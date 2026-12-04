@@ -396,10 +396,10 @@ bool FatEnsureCapacity(std::size_t requiredClusters,std::wstring& error){
  const std::uint32_t fatCapacity=static_cast<std::uint32_t>(g_fat.sectorsPerFat)*256u;
  const std::uint32_t maxClusters=(std::min)(65524u,fatCapacity>2?fatCapacity-2:0u);
  const std::uint32_t currentClusters=(g_fat.total-g_fat.dataStart)/g_fat.spc;
- if(currentClusters>=maxClusters){error=L"FAT16 volume has reached its maximum supported cluster count.";return false;}
  std::size_t freeClusters=0;
  for(std::uint32_t c=2;c<=currentClusters+1;++c)if(FatGet(static_cast<std::uint16_t>(c))==0)++freeClusters;
  if(freeClusters>=requiredClusters)return true;
+ if(currentClusters>=maxClusters){error=L"FAT16 volume has reached its maximum supported cluster count.";return false;}
  const std::uint64_t missing=requiredClusters-freeClusters;
  const std::uint64_t targetClusters=(std::min<std::uint64_t>)(maxClusters,
   static_cast<std::uint64_t>(currentClusters)+missing+128u);
