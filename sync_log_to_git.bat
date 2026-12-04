@@ -44,7 +44,7 @@ if "%CURRENT_BRANCH%"=="" (
 
 echo.
 echo Committing log: %LOG_FILE%
-git commit -m "Update project log"
+git commit --only -m "Update project log" -- "%LOG_FILE%"
 if errorlevel 1 goto :failed
 
 echo.
