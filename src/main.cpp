@@ -158,14 +158,35 @@ bool ReadAt(HANDLE file, std::uint64_t offset, void* buffer, DWORD bytes)
 bool ImageReadAt(std::uint64_t off,void* buf,DWORD bytes) {
  if(!ReadAt(g_image.file,off,buf,bytes)) return false;
  BYTE* p=(BYTE*)buf; auto pos=off; DWORD left=bytes;
- while(left){auto sec=pos/512; DWORD in=(DWORD)(pos%512),n=(std::min)(left,512-in); auto it=g_overlay.find(sec); if(it!=g_overlay.end()) std::memcpy(p,it->second.data()+in,n); p+=n;pos+=n;left-=n;} return true;
+ while(left){
+  if(pos<g_image.dataOffset)return false;
+  const auto rel=pos-g_image.dataOffset; const auto sec=rel/512;
+  const DWORD in=static_cast<DWORD>(rel%512),n=(std::min)(left,512-in);
+  auto it=g_overlay.find(sec); if(it!=g_overlay.end()) std::memcpy(p,it->second.data()+in,n);
+  p+=n;pos+=n;left-=n;
+ } return true;
 }
 bool ImageWriteAt(std::uint64_t off,const void* buf,DWORD bytes) {
  const BYTE* p=(const BYTE*)buf; auto pos=off; DWORD left=bytes;
- while(left){auto sec=pos/512;DWORD in=(DWORD)(pos%512),n=(std::min)(left,512-in);auto it=g_overlay.find(sec);if(it==g_overlay.end()){std::array<BYTE,512>b{};if(!ReadAt(g_image.file,sec*512,b.data(),512))return false;it=g_overlay.emplace(sec,b).first;}std::memcpy(it->second.data()+in,p,n);p+=n;pos+=n;left-=n;}g_dirty=true;return true;
+ while(left){
+  if(pos<g_image.dataOffset)return false;
+  const auto rel=pos-g_image.dataOffset; const auto sec=rel/512;
+  const DWORD in=static_cast<DWORD>(rel%512),n=(std::min)(left,512-in);
+  auto it=g_overlay.find(sec);
+  if(it==g_overlay.end()){
+   std::array<BYTE,512>b{};
+   if(!ReadAt(g_image.file,g_image.dataOffset+sec*512,b.data(),512))return false;
+   it=g_overlay.emplace(sec,b).first;
+  }
+  std::memcpy(it->second.data()+in,p,n);p+=n;pos+=n;left-=n;
+ }g_dirty=true;return true;
 }
 bool SaveOverlay() {
- for(auto&e:g_overlay){LARGE_INTEGER p{};p.QuadPart=(LONGLONG)(e.first*512);if(!SetFilePointerEx(g_image.file,p,nullptr,FILE_BEGIN))return false;DWORD n=0;if(!WriteFile(g_image.file,e.second.data(),512,&n,nullptr)||n!=512)return false;}
+ for(auto&e:g_overlay){
+  LARGE_INTEGER p{};p.QuadPart=static_cast<LONGLONG>(g_image.dataOffset+e.first*512);
+  if(!SetFilePointerEx(g_image.file,p,nullptr,FILE_BEGIN))return false;
+  DWORD n=0;if(!WriteFile(g_image.file,e.second.data(),512,&n,nullptr)||n!=512)return false;
+ }
  if(!FlushFileBuffers(g_image.file))return false;g_overlay.clear();g_dirty=false;g_image.originalFileSize=g_image.fileSize;return true;
 }
 void SetPanelText(HWND panel, const std::wstring& text)
