@@ -362,7 +362,6 @@ void FatDoubleClick(HWND hwnd)
     FatRefresh();
 }
 
-namespace
 
 std::uint16_t FatGet(std::uint16_t c){BYTE b[2]{};if(!ImageReadAt(FatOffset(g_fat.fatStart)+(std::uint64_t)c*2,b,2))return 0xFFFF;return Le16(b);}
 bool FatSet(std::uint16_t c,std::uint16_t v){BYTE b[2]{(BYTE)v,(BYTE)(v>>8)};for(unsigned f=0;f<g_fat.fats;++f)if(!ImageWriteAt(FatOffset(g_fat.fatStart+f*g_fat.sectorsPerFat)+(std::uint64_t)c*2,b,2))return false;return true;}
