@@ -434,7 +434,7 @@ bool FatEnsureCapacity(std::size_t requiredClusters,std::wstring& error){
  if(!ImageReadAt(g_fat.bpbOffset+19,old16,2)){error=L"Cannot read FAT16 BPB size fields.";return false;}
  if(Le16(old16)!=0){
   if(newTotal>0xFFFFu){BYTE zero[2]{};if(!ImageWriteAt(g_fat.bpbOffset+19,zero,2)||!ImageWriteAt(g_fat.bpbOffset+32,bpbTotal,4)){error=L"Cannot update FAT16 BPB size.";return false;}}
-  else {BYTE small[2]{static_cast<BYTE>(newTotal),static_cast<BYTE>(newTotal>>8)};if(!ImageWriteAt(g_fat.bpbOffset+19,small,2)){error=L"Cannot update FAT16 BPB size.";return false;}}
+  else {BYTE smallBytes[2]{static_cast<BYTE>(newTotal),static_cast<BYTE>(newTotal>>8)};if(!ImageWriteAt(g_fat.bpbOffset+19,smallBytes,2)){error=L"Cannot update FAT16 BPB size.";return false;}}
  }else if(!ImageWriteAt(g_fat.bpbOffset+32,bpbTotal,4)){error=L"Cannot update FAT16 BPB size.";return false;}
  g_fat.total=newTotal;g_fat.partitionSectors=newTotal;
  for(auto& p:g_image.partitions)if(p.index!=0&&p.firstLba==g_fat.partitionStart&&p.sectorCount!=0){p.sectorCount=newTotal;break;}
