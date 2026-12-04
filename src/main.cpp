@@ -532,6 +532,10 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         g_imagesPanel = CreatePanel(hwnd, L"  Attached images\r\n\r\n  No image is open.", 2001);
         g_diskInfoPanel = CreatePanel(hwnd, L"  Disk information", 2002);
         g_partitionsPanel = CreatePanel(hwnd, L"  Partitions", 2003);
+        g_contentsList = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", nullptr,
+            WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
+            0, 0, 100, 100, hwnd, reinterpret_cast<HMENU>(2004),
+            GetModuleHandleW(nullptr), nullptr);
         g_statusBar = CreateWindowExW(
             0, L"STATIC", L"Ready  |  No image  |  LBA: -",
             WS_CHILD | WS_VISIBLE | WS_BORDER | SS_LEFT | SS_CENTERIMAGE,
