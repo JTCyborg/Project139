@@ -22,10 +22,10 @@ if errorlevel 1 (
     exit /b 1
 )
 
-cmake -S "%~dp0" -B "%~dp0%BUILD_DIR%" -A %ARCH%
+cmake -S . -B "%BUILD_DIR%" -A %ARCH%
 if errorlevel 1 goto :failed
 
-cmake --build "%~dp0%BUILD_DIR%" --config Release --parallel
+cmake --build "%BUILD_DIR%" --config Release --parallel
 if errorlevel 1 goto :failed
 
 echo.
