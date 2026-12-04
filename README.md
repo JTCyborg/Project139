@@ -11,7 +11,7 @@ and saving hard-disk image files.
 - CMake
 - No dependency on Project131
 
-## Supported image formats
+## Supported image formats (planned)
 
 - RAW HDF (512-byte logical sectors)
 - VHD Fixed
@@ -29,12 +29,33 @@ and saving hard-disk image files.
 
 ## Build
 
-Open the repository folder in Visual Studio with CMake support, or run:
+Run `build.bat` for an x64 Release build.
 
-```powershell
-cmake -S . -B build
-cmake --build build --config Release
+For an x86 Release build, run:
+
+```bat
+build.bat x86
 ```
 
-The current commit contains only the initial Win32 application shell.
-The image engine and editing features are not implemented yet.
+The equivalent CMake commands are:
+
+```powershell
+cmake -S . -B build-x64 -A x64
+cmake --build build-x64 --config Release
+```
+
+## Git helper scripts
+
+- `update_from_git.bat` — updates the current clean `main` branch using fast-forward only.
+  It stops if local changes are present.
+- `build.bat [x86|x64]` — configures and builds the application.
+- `sync_log_to_git.bat [path-to-log]` — stages, commits, and pushes a changed log file.
+  Without an argument, it synchronizes `PROJECT_LOG.md`.
+
+The scripts require Git and/or CMake to be installed and available in `PATH`.
+
+## Current status
+
+The current application contains the initial Win32 interface shell and placeholder
+File menu actions. The RAW HDF / VHD image engine and actual disk editing operations
+are not implemented yet.
