@@ -559,7 +559,7 @@ bool FatMakeShortAlias(const std::wstring& name,BYTE out[11]){
 }
 std::vector<std::array<BYTE,32>> FatBuildEntries(const std::wstring& name,const BYTE shortName[11],const BYTE shortEntry[32]){
  std::vector<std::array<BYTE,32>> result;
- if(name.size()<=12&&FatShort(name,const_cast<BYTE*>(shortName))){std::array<BYTE,32> e{};memcpy(e.data(),shortEntry,32);result.push_back(e);return result;}
+ BYTE candidate[11]{};if(FatShort(name,candidate)&&!memcmp(candidate,shortName,11)){std::array<BYTE,32> e{};memcpy(e.data(),shortEntry,32);result.push_back(e);return result;}
  const size_t count=(name.size()+1+12)/13;const BYTE sum=FatLfnChecksum(shortName);
  static const unsigned offsets[13]={1,3,5,7,9,14,16,18,20,22,24,28,30};
  for(size_t ord=count;ord>=1;--ord){
@@ -569,7 +569,7 @@ std::vector<std::array<BYTE,32>> FatBuildEntries(const std::wstring& name,const 
  }
  std::array<BYTE,32> se{};memcpy(se.data(),shortEntry,32);result.push_back(se);return result;
 }
-bool FatDirectorySlots(std::vector<std::uint64_t>& slots,bool allowExtend,std::wstring& error){
+bool FatDirectorySlots(std::vector<std::uint64_t>& slots,std::size_t requiredEntries,bool allowExtend,std::wstring& error){
  slots.clear();
  const bool fixedRoot=g_fat.root&&!g_fat.fat32;
  if(fixedRoot){
@@ -582,21 +582,24 @@ bool FatDirectorySlots(std::vector<std::uint64_t>& slots,bool allowExtend,std::w
  for(auto c:chain){const auto off=FatOffset(g_fat.dataStart+(c-2)*g_fat.spc);for(size_t i=0;i<cb/32;++i)slots.push_back(off+i*32);}
  if(!allowExtend)return true;
  BYTE old[32];size_t run=0;
- for(auto off:slots){if(!ImageReadAt(off,old,32)){error=L"Cannot inspect directory entries.";return false;}if(old[0]==0||old[0]==0xE5)++run;else run=0;if(run>=21)return true;}
+ for(auto off:slots){if(!ImageReadAt(off,old,32)){error=L"Cannot inspect directory entries.";return false;}if(old[0]==0||old[0]==0xE5)++run;else run=0;if(run>=requiredEntries)return true;}
+ const std::size_t slotsPerCluster=cb/32;
+ const std::size_t extraCount=(requiredEntries+slotsPerCluster-1)/slotsPerCluster;
  std::vector<std::uint32_t> extra;
- if(g_fat.fat32){if(!FatAlloc32(1,extra)){error=L"No free cluster available to extend this directory.";return false;}}
- else{std::vector<std::uint16_t> c16;if(!FatAlloc(1,c16)){error=L"No free cluster available to extend this directory.";return false;}extra.push_back(c16[0]);}
- if(!FatSet32){ }
+ if(g_fat.fat32){if(!FatAlloc32(extraCount,extra)){error=L"No free clusters available to extend this directory.";return false;}}
+ else{std::vector<std::uint16_t> c16;if(!FatAlloc(extraCount,c16)){error=L"No free clusters available to extend this directory.";return false;}extra.assign(c16.begin(),c16.end());}
  const std::uint32_t tail=chain.back();
- if(g_fat.fat32){if(!FatSet32(tail,extra[0])){error=L"Cannot link the extended directory cluster.";return false;}}
- else{if(!FatSet(static_cast<std::uint16_t>(tail),static_cast<std::uint16_t>(extra[0]))){error=L"Cannot link the extended directory cluster.";return false;}}
- std::vector<BYTE> zero(cb,0);const auto newOff=FatOffset(g_fat.dataStart+(extra[0]-2)*g_fat.spc);
- if(!ImageWriteAt(newOff,zero.data(),static_cast<DWORD>(zero.size()))){error=L"Cannot initialize the extended directory cluster.";return false;}
- for(size_t i=0;i<cb/32;++i)slots.push_back(newOff+i*32);
+ if(g_fat.fat32){if(!FatSet32(tail,extra.front())){error=L"Cannot link the extended directory chain.";return false;}}
+ else{if(!FatSet(static_cast<std::uint16_t>(tail),static_cast<std::uint16_t>(extra.front()))){error=L"Cannot link the extended directory chain.";return false;}}
+ for(std::size_t i=0;i<extra.size();++i){
+  std::vector<BYTE> zero(cb,0);const auto newOff=FatOffset(g_fat.dataStart+(extra[i]-2)*g_fat.spc);
+  if(!ImageWriteAt(newOff,zero.data(),static_cast<DWORD>(zero.size()))){error=L"Cannot initialize an extended directory cluster.";return false;}
+  for(size_t j=0;j<slotsPerCluster;++j)slots.push_back(newOff+j*32);
+ }
  return true;
 }
 bool FatAddEntries(const std::vector<std::array<BYTE,32>>& entries,std::wstring& error){
- std::vector<std::uint64_t> slots;if(!FatDirectorySlots(slots,true,error))return false;
+ std::vector<std::uint64_t> slots;if(!FatDirectorySlots(slots,entries.size(),true,error))return false;
  for(size_t start=0;start+entries.size()<=slots.size();++start){
   bool free=true;BYTE old[32];
   for(size_t j=0;j<entries.size();++j){if(!ImageReadAt(slots[start+j],old,32))return false;if(old[0]!=0&&old[0]!=0xE5){free=false;break;}}
