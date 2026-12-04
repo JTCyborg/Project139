@@ -21,19 +21,19 @@ if errorlevel 1 (
 )
 
 for /f "delims=" %%B in ('git branch --show-current') do set "CURRENT_BRANCH=%%B"
-if not "%CURRENT_BRANCH%"=="main" (
-    echo ERROR: Expected branch main, current branch is "%CURRENT_BRANCH%".
-    echo Switch to main before running this update script.
+if not defined CURRENT_BRANCH (
+    echo ERROR: Detached HEAD state. Switch to a branch before updating.
     pause
     exit /b 1
 )
 
 echo.
+echo Current branch: %CURRENT_BRANCH%
 echo Keeping existing build directories; CMake will regenerate them when needed.
 
-git status --porcelain
 for /f "delims=" %%S in ('git status --porcelain') do (
     echo ERROR: Local changes detected. Commit or stash them before updating.
+    git status --short
     pause
     exit /b 1
 )
@@ -44,12 +44,12 @@ git fetch origin
 if errorlevel 1 goto :failed
 
 echo.
-echo Fast-forwarding main...
-git pull --ff-only origin main
+echo Fast-forwarding %CURRENT_BRANCH%...
+git pull --ff-only origin "%CURRENT_BRANCH%"
 if errorlevel 1 goto :failed
 
 echo.
-echo Update completed.
+echo Update completed on branch %CURRENT_BRANCH%.
 pause
 exit /b 0
 
