@@ -1065,34 +1065,41 @@ bool CreateRawFat32Image(const std::wstring& path, std::uint64_t sizeMiB, std::w
 
 void CreateImageDialog(HWND hwnd)
 {
-    wchar_t fileName[MAX_PATH] = L"NewDisk.hdf";
+    wchar_t fileName[MAX_PATH] = L"NewDisk.img";
     OPENFILENAMEW save{};
     save.lStructSize = sizeof(save);
     save.hwndOwner = hwnd;
-    save.lpstrFilter = L"RAW disk image (*.hdf;*.img;*.raw)\0*.hdf;*.img;*.raw\0All files (*.*)\0*.*\0";
+    save.lpstrFilter = L"RAW disk image (*.img;*.raw)\0*.img;*.raw\0All files (*.*)\0*.*\0";
     save.lpstrFile = fileName;
     save.nMaxFile = MAX_PATH;
-    save.lpstrDefExt = L"hdf";
+    save.lpstrDefExt = L"img";
     save.Flags = OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_HIDEREADONLY;
-    save.lpstrTitle = L"Create RAW FAT32 disk image";
+    save.lpstrTitle = L"Create RAW FAT32 disk image (not RS-IDE HDF)";
     if (!GetSaveFileNameW(&save)) return;
 
-    const TASKDIALOG_BUTTON sizes[] = {
-        { 1, L"64 MiB" }, { 2, L"128 MiB" }, { 3, L"256 MiB (recommended)" },
-        { 4, L"512 MiB" }, { 5, L"1024 MiB" }, { 6, L"2048 MiB" }
-    };
-    TASKDIALOGCONFIG config{};
-    config.cbSize = sizeof(config);
-    config.hwndParent = hwnd;
-    config.dwFlags = TDF_USE_COMMAND_LINKS;
-    config.pszWindowTitle = L"Create disk image";
-    config.pszMainInstruction = L"Select the virtual disk capacity";
-    config.pszContent = L"A new RAW image will be created with an MBR partition and an empty FAT32 filesystem.";
-    config.cButtons = static_cast<UINT>(std::size(sizes));
-    config.pButtons = sizes;
-    config.nDefaultButton = 3;
-    int selected = 0;
-    if (FAILED(TaskDialogIndirect(&config, &selected, nullptr, nullptr)) || selected < 1 || selected > 6)
+    // Use a classic Win32 popup menu here instead of TaskDialogIndirect.
+    // TaskDialogIndirect is exported by newer Common Controls versions only;
+    // importing it can prevent the executable from starting on older Windows
+    // installations with "ordinal 345 not found".
+    HMENU sizeMenu = CreatePopupMenu();
+    if (!sizeMenu) {
+        MessageBoxW(hwnd, L"Cannot create the image-size menu.", kWindowTitle, MB_OK | MB_ICONERROR);
+        return;
+    }
+    AppendMenuW(sizeMenu, MF_STRING, 1, L"64 MiB");
+    AppendMenuW(sizeMenu, MF_STRING, 2, L"128 MiB");
+    AppendMenuW(sizeMenu, MF_STRING, 3, L"256 MiB (recommended)");
+    AppendMenuW(sizeMenu, MF_STRING, 4, L"512 MiB");
+    AppendMenuW(sizeMenu, MF_STRING, 5, L"1024 MiB");
+    AppendMenuW(sizeMenu, MF_STRING, 6, L"2048 MiB");
+
+    POINT menuPoint{};
+    GetCursorPos(&menuPoint);
+    int selected = static_cast<int>(TrackPopupMenu(
+        sizeMenu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+        menuPoint.x, menuPoint.y, 0, hwnd, nullptr));
+    DestroyMenu(sizeMenu);
+    if (selected < 1 || selected > 6)
         return;
 
     static const std::uint64_t capacities[] = { 0, 64, 128, 256, 512, 1024, 2048 };
