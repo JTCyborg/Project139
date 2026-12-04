@@ -83,7 +83,7 @@ POINT g_dragStart{};
 int g_dragIndex=LB_ERR;
 bool g_dragStarted=false;
 
-struct FatItem { std::wstring name; bool dir=false; std::uint32_t cluster=0; std::uint32_t size=0; std::array<BYTE,11> shortName{}; };
+struct FatItem { std::wstring name; bool dir=false; std::uint32_t cluster=0; std::uint32_t size=0; std::array<BYTE,11> shortName{}; std::vector<std::uint64_t> entryOffsets; };
 struct FatState {
  bool mounted=false, root=true, fat32=false;
  std::uint64_t volumeOffset=0, bpbOffset=0, partitionEntryOffset=0;
@@ -358,14 +358,17 @@ bool FatReadDir(bool root,std::uint32_t first) {
    if(!ImageReadAt(FatOffset(sec),data.data()+i*cb,static_cast<DWORD>(cb))) return false;
   }
  }
- g_fat.items.clear();std::vector<std::array<BYTE,32>> lfn;
+ g_fat.items.clear();std::vector<std::array<BYTE,32>> lfn;std::vector<std::uint64_t> lfnOffsets;
+ std::vector<std::uint64_t> slotOffsets;
+ if(root&&!g_fat.fat32){for(std::size_t o=0;o<data.size();o+=32)slotOffsets.push_back(FatOffset(g_fat.rootStart)+o);}
+ else {const std::uint32_t startCluster=root?g_fat.rootCluster:first;std::vector<std::uint32_t> dirChain;if(!FatChain(startCluster,dirChain))return false;const std::size_t per=static_cast<std::size_t>(g_fat.spc)*512/32;for(auto c:dirChain){const auto base=FatOffset(g_fat.dataStart+(c-2)*g_fat.spc);for(std::size_t j=0;j<per;++j)slotOffsets.push_back(base+j*32);}}
  for(std::size_t o=0;o+32<=data.size();o+=32) {
   const BYTE* e=data.data()+o;
   if(e[0]==0) break;
-  if(e[0]==0xE5){lfn.clear();continue;}
-  if(e[11]==0x0F){std::array<BYTE,32> q{};memcpy(q.data(),e,32);if(e[0]&0x40)lfn.clear();lfn.push_back(q);continue;}
-  if(e[11]&0x08){lfn.clear();continue;}
-  FatItem it;it.name=FatDecodeLfn(lfn,e);if(it.name.empty())it.name=FatName(e);lfn.clear();
+  if(e[0]==0xE5){lfn.clear();lfnOffsets.clear();continue;}
+  if(e[11]==0x0F){std::array<BYTE,32> q{};memcpy(q.data(),e,32);if(e[0]&0x40){lfn.clear();lfnOffsets.clear();}lfn.push_back(q);lfnOffsets.push_back(dirBase+o);continue;}
+  if(e[11]&0x08){lfn.clear();lfnOffsets.clear();continue;}
+  FatItem it;it.name=FatDecodeLfn(lfn,e);if(it.name.empty())it.name=FatName(e);it.entryOffsets=lfnOffsets;it.entryOffsets.push_back(slotOffsets[o/32]);lfn.clear();lfnOffsets.clear();
   memcpy(it.shortName.data(),e,11);it.dir=(e[11]&0x10)!=0;it.cluster=Le16(e+26);
   if(g_fat.fat32)it.cluster|=static_cast<std::uint32_t>(Le16(e+20))<<16;
   it.size=ReadLe32(e+28);
@@ -692,15 +695,23 @@ bool FatAddEntries(const std::vector<std::array<BYTE,32>>& entries,std::wstring&
  for(size_t j=0;j<entries.size();++j)if(!ImageWriteAt(slots[start+j],entries[j].data(),32)){error=L"Directory entry write failed.";return false;}
  return true;
 }
-bool FatImportFile(const std::wstring& path,std::wstring& error){
+bool FatFreeChain(const FatItem& item,std::wstring& error){
+ if(item.cluster<2)return true;std::vector<std::uint32_t> chain;if(!FatChain(item.cluster,chain)){error=L"Cannot read existing file cluster chain.";return false;}
+ for(auto c:chain){const bool ok=g_fat.fat32?FatSet32(c,0):FatSet(static_cast<std::uint16_t>(c),0);if(!ok){error=L"Cannot release existing file clusters.";return false;}}
+ for(auto off:item.entryOffsets){BYTE deleted=0xE5;if(!ImageWriteAt(off,&deleted,1)){error=L"Cannot remove old directory entries.";return false;}}
+ return true;
+}
+bool FatImportFile(const std::wstring& path,std::wstring& error,bool replaceExisting=false){
  HANDLE f=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
  if(f==INVALID_HANDLE_VALUE){error=L"Cannot open: "+path;return false;}
  LARGE_INTEGER z{};if(!GetFileSizeEx(f,&z)||z.QuadPart<0||z.QuadPart>0xFFFFFFFFll){CloseHandle(f);error=L"File exceeds the FAT 32-bit file-size limit.";return false;}
  const std::wstring name=FileNameOnly(path);if(name.empty()||name.size()>255){CloseHandle(f);error=L"VFAT filename must contain 1..255 UTF-16 characters.";return false;}
- for(const auto& it:g_fat.items)if(_wcsicmp(it.name.c_str(),name.c_str())==0){CloseHandle(f);error=L"Name already exists: "+name;return false;}
- BYTE sn[11];if(!FatMakeShortAlias(name,sn)){CloseHandle(f);error=L"Cannot generate a unique FAT short-name alias.";return false;}
+ const auto existing=std::find_if(g_fat.items.begin(),g_fat.items.end(),[&](const FatItem& it){return _wcsicmp(it.name.c_str(),name.c_str())==0;});
+ if(existing!=g_fat.items.end()&&(!replaceExisting||existing->dir)){CloseHandle(f);error=existing->dir?L"A directory already has this name: "+name:L"Name already exists: "+name;return false;}
+ BYTE sn[11];if(existing!=g_fat.items.end())memcpy(sn,existing->shortName.data(),11);else if(!FatMakeShortAlias(name,sn)){CloseHandle(f);error=L"Cannot generate a unique FAT short-name alias.";return false;}
  std::vector<BYTE> data;try{data.resize(static_cast<size_t>(z.QuadPart));}catch(...){CloseHandle(f);error=L"Not enough memory to stage this file.";return false;}
  size_t pos=0;while(pos<data.size()){DWORD got=0,ask=static_cast<DWORD>((std::min)(data.size()-pos,static_cast<size_t>(1<<20)));if(!ReadFile(f,data.data()+pos,ask,&got,nullptr)||!got){CloseHandle(f);error=L"Read error: "+name;return false;}pos+=got;}CloseHandle(f);
+ if(existing!=g_fat.items.end()&&!FatFreeChain(*existing,error))return false;
  const size_t cb=static_cast<size_t>(g_fat.spc)*512,need=data.empty()?0:(data.size()+cb-1)/cb;
  std::vector<uint32_t> chain;
  if(g_fat.fat32){if(!FatEnsureCapacity32(need,error))return false;if(!FatAlloc32(need,chain)){error=L"Not enough free FAT32 clusters.";return false;}}
@@ -732,7 +743,7 @@ bool FatCreateDirectory(const std::wstring& name,uint32_t& newCluster,std::wstri
 }
 bool FatImportPath(const std::wstring& path,std::wstring& error);
 bool FatUpdateFsInfo(std::wstring& error);
-bool FatImportTransactional(const std::wstring& path,std::wstring& error){
+bool FatImportTransactional(const std::wstring& path,std::wstring& error,bool replaceExisting=false){
  const auto overlayBefore=g_overlay;const bool dirtyBefore=g_dirty;const uint64_t sizeBefore=g_image.fileSize,sectorsBefore=g_image.sectorCount;
  const auto fatBefore=g_fat;const auto partsBefore=g_image.partitions;
  auto rollback=[&](){
@@ -740,13 +751,13 @@ bool FatImportTransactional(const std::wstring& path,std::wstring& error){
   if(g_image.fileSize>sizeBefore){LARGE_INTEGER end{};end.QuadPart=static_cast<LONGLONG>(sizeBefore);SetFilePointerEx(g_image.file,end,nullptr,FILE_BEGIN);SetEndOfFile(g_image.file);}
   g_image.fileSize=sizeBefore;g_image.sectorCount=sectorsBefore;UpdateDiskPanels();
  };
- if(!FatImportPath(path,error)){rollback();return false;}
+ if(!FatImportPath(path,error,replaceExisting)){rollback();return false;}
  if(!FatUpdateFsInfo(error)){rollback();return false;}
  return true;
 }
-bool FatImportPath(const std::wstring& path,std::wstring& error){
+bool FatImportPath(const std::wstring& path,std::wstring& error,bool replaceExisting=false){
  const DWORD attr=GetFileAttributesW(path.c_str());if(attr==INVALID_FILE_ATTRIBUTES){error=L"Cannot access: "+path;return false;}
- if(!(attr&FILE_ATTRIBUTE_DIRECTORY))return FatImportFile(path,error);
+ if(!(attr&FILE_ATTRIBUTE_DIRECTORY))return FatImportFile(path,error,replaceExisting);
  const std::wstring name=FileNameOnly(path);uint32_t cluster=0;if(!FatCreateDirectory(name,cluster,error))return false;
  const bool parentRoot=g_fat.root;const uint32_t parentCurrent=g_fat.current;const std::wstring parentPath=g_fat.path;
  if(!FatReadDir(false,cluster)){error=L"Cannot open newly created directory: "+name;return false;}
@@ -754,14 +765,14 @@ bool FatImportPath(const std::wstring& path,std::wstring& error){
  WIN32_FIND_DATAW fd{};HANDLE h=FindFirstFileW((path+L"\\*").c_str(),&fd);
  if(h==INVALID_HANDLE_VALUE){error=L"Cannot enumerate directory: "+path;FatReadDir(parentRoot,parentCurrent);g_fat.path=parentPath;return false;}
  bool ok=true;do{if(!wcscmp(fd.cFileName,L".")||!wcscmp(fd.cFileName,L".."))continue;
-  if(!FatImportPath(path+L"\\"+fd.cFileName,error)){ok=false;break;}
+  if(!FatImportPath(path+L"\\"+fd.cFileName,error,false)){ok=false;break;}
  }while(FindNextFileW(h,&fd));FindClose(h);
  if(!FatReadDir(parentRoot,parentCurrent)){error=L"Cannot return to parent directory.";return false;}g_fat.path=parentPath;return ok;
 }
 bool FatReadFile(const FatItem& it,std::vector<BYTE>& data){data.clear();if(!it.size)return true;std::vector<std::uint32_t> ch;if(!FatChain(it.cluster,ch))return false;size_t cb=(size_t)g_fat.spc*512;if(ch.size()*cb<it.size)return false;data.resize(it.size);size_t pos=0;for(auto c:ch){if(pos>=data.size())break;size_t n=(std::min)(cb,data.size()-pos);auto sec=g_fat.dataStart+(c-2)*g_fat.spc;if(!ImageReadAt(FatOffset(sec),data.data()+pos,(DWORD)n))return false;pos+=n;}return pos==data.size();}
 bool FatExportToTemp(const FatItem& it,std::wstring& path,std::wstring& error){std::vector<BYTE>d;if(!FatReadFile(it,d)){error=L"Cannot read FAT16/FAT32 file.";return false;}wchar_t t[MAX_PATH]{};if(!GetTempPathW(MAX_PATH,t)){error=L"Cannot locate temp folder.";return false;}std::wstring dir=std::wstring(t)+L"Project139-DnD";CreateDirectoryW(dir.c_str(),nullptr);path=dir+L"\\"+it.name;HANDLE f=CreateFileW(path.c_str(),GENERIC_WRITE,FILE_SHARE_READ,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_TEMPORARY,nullptr);if(f==INVALID_HANDLE_VALUE){error=L"Cannot create temporary file.";return false;}size_t p=0;while(p<d.size()){DWORD n=0,a=(DWORD)(std::min)(d.size()-p,(size_t)(1<<20));if(!WriteFile(f,d.data()+p,a,&n,nullptr)||!n){CloseHandle(f);error=L"Temporary file write failed.";return false;}p+=n;}CloseHandle(f);return true;}
 class DragSrc:public IDropSource{LONG refs=1;public:HRESULT STDMETHODCALLTYPE QueryInterface(REFIID i,void**p)override{if(!p)return E_POINTER;*p=nullptr;if(i==IID_IUnknown||i==IID_IDropSource){*p=this;AddRef();return S_OK;}return E_NOINTERFACE;}ULONG STDMETHODCALLTYPE AddRef()override{return InterlockedIncrement(&refs);}ULONG STDMETHODCALLTYPE Release()override{ULONG n=InterlockedDecrement(&refs);if(!n)delete this;return n;}HRESULT STDMETHODCALLTYPE QueryContinueDrag(BOOL esc,DWORD k)override{if(esc)return DRAGDROP_S_CANCEL;return(k&MK_LBUTTON)?S_OK:DRAGDROP_S_DROP;}HRESULT STDMETHODCALLTYPE GiveFeedback(DWORD)override{return DRAGDROP_S_USEDEFAULTCURSORS;}};
-class DropTarget:public IDropTarget{LONG refs=1;HWND owner;public:DropTarget(HWND h):owner(h){}HRESULT STDMETHODCALLTYPE QueryInterface(REFIID i,void**p)override{if(!p)return E_POINTER;*p=nullptr;if(i==IID_IUnknown||i==IID_IDropTarget){*p=this;AddRef();return S_OK;}return E_NOINTERFACE;}ULONG STDMETHODCALLTYPE AddRef()override{return InterlockedIncrement(&refs);}ULONG STDMETHODCALLTYPE Release()override{ULONG n=InterlockedDecrement(&refs);if(!n)delete this;return n;}HRESULT STDMETHODCALLTYPE DragEnter(IDataObject*d,DWORD,POINTL,DWORD*e)override{FORMATETC f{CF_HDROP,nullptr,DVASPECT_CONTENT,-1,TYMED_HGLOBAL};*e=(g_fat.mounted&&d&&SUCCEEDED(d->QueryGetData(&f)))?DROPEFFECT_COPY:DROPEFFECT_NONE;return S_OK;}HRESULT STDMETHODCALLTYPE DragOver(DWORD,POINTL,DWORD*e)override{*e=g_fat.mounted?DROPEFFECT_COPY:DROPEFFECT_NONE;return S_OK;}HRESULT STDMETHODCALLTYPE DragLeave()override{return S_OK;}HRESULT STDMETHODCALLTYPE Drop(IDataObject*d,DWORD,POINTL,DWORD*e)override{*e=DROPEFFECT_NONE;FORMATETC f{CF_HDROP,nullptr,DVASPECT_CONTENT,-1,TYMED_HGLOBAL};STGMEDIUM m{};if(!d||FAILED(d->GetData(&f,&m)))return E_FAIL;HDROP h=(HDROP)m.hGlobal;UINT count=DragQueryFileW(h,0xFFFFFFFF,nullptr,0),ok=0;std::wstring errors;for(UINT i=0;i<count;++i){UINT n=DragQueryFileW(h,i,nullptr,0);std::wstring p(n+1,L'\0');DragQueryFileW(h,i,p.data(),n+1);p.resize(n);DWORD a=GetFileAttributesW(p.c_str());if(a==INVALID_FILE_ATTRIBUTES){errors+=L"Cannot access: "+p+L"\r\n";continue;}std::wstring err;if(FatImportTransactional(p,err))++ok;else errors+=err+L"\r\n";}ReleaseStgMedium(&m);FatReadDir(g_fat.root,g_fat.current);FatRefresh();SetPanelText(g_statusBar,L"Imported "+std::to_wstring(ok)+L" file(s)"+(g_dirty?L" - unsaved":L""));if(!errors.empty())MessageBoxW(owner,errors.c_str(),kWindowTitle,MB_OK|MB_ICONWARNING);if(ok)*e=DROPEFFECT_COPY;return S_OK;}};
+class DropTarget:public IDropTarget{LONG refs=1;HWND owner;public:DropTarget(HWND h):owner(h){}HRESULT STDMETHODCALLTYPE QueryInterface(REFIID i,void**p)override{if(!p)return E_POINTER;*p=nullptr;if(i==IID_IUnknown||i==IID_IDropTarget){*p=this;AddRef();return S_OK;}return E_NOINTERFACE;}ULONG STDMETHODCALLTYPE AddRef()override{return InterlockedIncrement(&refs);}ULONG STDMETHODCALLTYPE Release()override{ULONG n=InterlockedDecrement(&refs);if(!n)delete this;return n;}HRESULT STDMETHODCALLTYPE DragEnter(IDataObject*d,DWORD,POINTL,DWORD*e)override{FORMATETC f{CF_HDROP,nullptr,DVASPECT_CONTENT,-1,TYMED_HGLOBAL};*e=(g_fat.mounted&&d&&SUCCEEDED(d->QueryGetData(&f)))?DROPEFFECT_COPY:DROPEFFECT_NONE;return S_OK;}HRESULT STDMETHODCALLTYPE DragOver(DWORD,POINTL,DWORD*e)override{*e=g_fat.mounted?DROPEFFECT_COPY:DROPEFFECT_NONE;return S_OK;}HRESULT STDMETHODCALLTYPE DragLeave()override{return S_OK;}HRESULT STDMETHODCALLTYPE Drop(IDataObject*d,DWORD,POINTL,DWORD*e)override{*e=DROPEFFECT_NONE;FORMATETC f{CF_HDROP,nullptr,DVASPECT_CONTENT,-1,TYMED_HGLOBAL};STGMEDIUM m{};if(!d||FAILED(d->GetData(&f,&m)))return E_FAIL;HDROP h=(HDROP)m.hGlobal;UINT count=DragQueryFileW(h,0xFFFFFFFF,nullptr,0),ok=0;std::wstring errors;for(UINT i=0;i<count;++i){UINT n=DragQueryFileW(h,i,nullptr,0);std::wstring p(n+1,L'\0');DragQueryFileW(h,i,p.data(),n+1);p.resize(n);DWORD a=GetFileAttributesW(p.c_str());if(a==INVALID_FILE_ATTRIBUTES){errors+=L"Cannot access: "+p+L"\r\n";continue;}std::wstring err;bool replace=false;const std::wstring incoming=FileNameOnly(p);auto collision=std::find_if(g_fat.items.begin(),g_fat.items.end(),[&](const FatItem& item){return _wcsicmp(item.name.c_str(),incoming.c_str())==0;});if(collision!=g_fat.items.end()){if(collision->dir){errors+=L"A directory already has this name: "+incoming+L"\r\n";continue;}const int answer=MessageBoxW(owner,(L"File \""+incoming+L"\" already exists on the disk image.\\r\\nReplace it?").c_str(),kWindowTitle,MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2);if(answer!=IDYES)continue;replace=true;}if(FatImportTransactional(p,err,replace))++ok;else errors+=err+L"\r\n";}ReleaseStgMedium(&m);FatReadDir(g_fat.root,g_fat.current);FatRefresh();SetPanelText(g_statusBar,L"Imported "+std::to_wstring(ok)+L" file(s)"+(g_dirty?L" - unsaved":L""));if(!errors.empty())MessageBoxW(owner,errors.c_str(),kWindowTitle,MB_OK|MB_ICONWARNING);if(ok)*e=DROPEFFECT_COPY;return S_OK;}};
 DropTarget* g_target=nullptr;
 LRESULT CALLBACK ListSubclass(HWND h,UINT m,WPARAM w,LPARAM l,UINT_PTR,DWORD_PTR){if(m==WM_LBUTTONDOWN){g_dragStart={GET_X_LPARAM(l),GET_Y_LPARAM(l)};LRESULT q=SendMessageW(h,LB_ITEMFROMPOINT,0,l);g_dragIndex=HIWORD(q)?LB_ERR:LOWORD(q);g_dragStarted=false;}if(m==WM_MOUSEMOVE&&(w&MK_LBUTTON)&&!g_dragStarted&&g_dragIndex>=0&&g_fat.mounted){POINT p{GET_X_LPARAM(l),GET_Y_LPARAM(l)};if(abs(p.x-g_dragStart.x)>GetSystemMetrics(SM_CXDRAG)||abs(p.y-g_dragStart.y)>GetSystemMetrics(SM_CYDRAG)){wchar_t line[1024]{};SendMessageW(h,LB_GETTEXT,g_dragIndex,(LPARAM)line);std::wstring t(line);if(t.rfind(L"[FILE] ",0)==0){std::wstring name=t.substr(7);auto q=name.find(L"   (");if(q!=std::wstring::npos)name.resize(q);auto it=std::find_if(g_fat.items.begin(),g_fat.items.end(),[&](const FatItem&x){return!x.dir&&x.name==name;});if(it!=g_fat.items.end()){std::wstring temp,err;if(FatExportToTemp(*it,temp,err)){PIDLIST_ABSOLUTE pidl=nullptr;if(SUCCEEDED(SHParseDisplayName(temp.c_str(),nullptr,&pidl,0,nullptr))){PCUITEMID_CHILD arr[1]{(PCUITEMID_CHILD)pidl};IDataObject*data=nullptr;if(SUCCEEDED(SHCreateDataObject(nullptr,1,arr,nullptr,IID_IDataObject,(void**)&data))){DragSrc*src=new DragSrc;DWORD effect=0;DoDragDrop(data,src,DROPEFFECT_COPY,&effect);src->Release();data->Release();}CoTaskMemFree(pidl);}}else MessageBoxW(GetParent(h),err.c_str(),kWindowTitle,MB_OK|MB_ICONERROR);}}g_dragStarted=true;}}if(m==WM_LBUTTONUP){g_dragIndex=LB_ERR;g_dragStarted=false;}return DefSubclassProc(h,m,w,l);}
 
