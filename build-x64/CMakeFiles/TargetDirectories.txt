@@ -1,0 +1,3 @@
+C:/Temp/trdos/139/build-x64/CMakeFiles/Project139.dir
+C:/Temp/trdos/139/build-x64/CMakeFiles/ALL_BUILD.dir
+C:/Temp/trdos/139/build-x64/CMakeFiles/ZERO_CHECK.dir
