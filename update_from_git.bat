@@ -28,13 +28,30 @@ if not "%CURRENT_BRANCH%"=="main" (
     exit /b 1
 )
 
-git status --porcelain
-if not errorlevel 1 (
-    for /f "delims=" %%S in ('git status --porcelain') do (
-        echo ERROR: Local changes detected. Commit or stash them before updating.
+echo.
+echo Removing previous build directories...
+if exist "build-x64\" (
+    rmdir /s /q "build-x64"
+    if exist "build-x64\" (
+        echo ERROR: Could not remove build-x64.
         pause
         exit /b 1
     )
+)
+if exist "build-x86\" (
+    rmdir /s /q "build-x86"
+    if exist "build-x86\" (
+        echo ERROR: Could not remove build-x86.
+        pause
+        exit /b 1
+    )
+)
+
+git status --porcelain
+for /f "delims=" %%S in ('git status --porcelain') do (
+    echo ERROR: Local changes detected. Commit or stash them before updating.
+    pause
+    exit /b 1
 )
 
 echo.
