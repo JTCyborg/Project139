@@ -404,14 +404,15 @@ bool FatMount(const PartitionInfo& p) {
  g_fatMountDiagnostic=L"Mounted successfully.";
  return true;
 }
-size_t FatCountFree32();
+bool FatCountFree32(size_t& count);
 bool FatUpdateFsInfo(std::wstring& error){
  if(!g_fat.fat32)return true;
  BYTE boot[512]{};if(!ImageReadAt(g_fat.bpbOffset,boot,512)){error=L"Cannot read FAT32 BPB for FSInfo update.";return false;}
  const uint16_t backup=Le16(boot+50),fsSector=Le16(boot+48),reserved=Le16(boot+14);
  if(!fsSector||fsSector>=reserved)return true;
  const uint32_t clusters=(g_fat.total-g_fat.dataStart)/g_fat.spc;
- const uint32_t freeCount=static_cast<uint32_t>(FatCountFree32());
+ size_t freeEntries=0;if(!FatCountFree32(freeEntries)){error=L"Cannot scan FAT32 allocation table for FSInfo.";return false;}
+ const uint32_t freeCount=static_cast<uint32_t>(freeEntries);
  const uint32_t next=0xFFFFFFFFu;
  auto update=[&](uint64_t off){
   BYTE fs[512]{};if(!ImageReadAt(off,fs,512))return false;
@@ -488,11 +489,11 @@ bool FatReadTable32(std::vector<BYTE>& table){
   if(!ImageReadAt(FatOffset(g_fat.fatStart)+pos,table.data()+pos,n))return false;pos+=n;}
  return true;
 }
-size_t FatCountFree32(){
- std::vector<BYTE> table;if(!FatReadTable32(table))return 0;
- const uint32_t clusters=(g_fat.total-g_fat.dataStart)/g_fat.spc;size_t freeCount=0;
+bool FatCountFree32(size_t& freeCount){
+ freeCount=0;std::vector<BYTE> table;if(!FatReadTable32(table))return false;
+ const uint32_t clusters=(g_fat.total-g_fat.dataStart)/g_fat.spc;
  for(uint32_t c=2;c<=clusters+1;++c)if((ReadLe32(table.data()+static_cast<size_t>(c)*4)&0x0FFFFFFFu)==0)++freeCount;
- return freeCount;
+ return true;
 }
 bool FatAlloc32(std::size_t n,std::vector<std::uint32_t>& chain){
  chain.clear();if(!n)return true;std::vector<BYTE> table;if(!FatReadTable32(table))return false;
@@ -507,7 +508,7 @@ bool FatEnsureCapacity32(std::size_t requiredClusters,std::wstring& error){
  const uint32_t current=(g_fat.total-g_fat.dataStart)/g_fat.spc;
  const uint64_t fatEntries=static_cast<uint64_t>(g_fat.sectorsPerFat)*128u;
  const uint32_t maxClusters=static_cast<uint32_t>((std::min<uint64_t>)(fatEntries>2?fatEntries-2:0,0x0FFFFFF5u));
- const size_t freeCount=FatCountFree32();
+ size_t freeCount=0;if(!FatCountFree32(freeCount)){error=L"Cannot scan FAT32 allocation table.";return false;}
  if(freeCount>=requiredClusters)return true;
  if(current>=maxClusters){error=L"FAT32 allocation table has no additional cluster entries.";return false;}
  const uint64_t missing=requiredClusters-freeCount;
