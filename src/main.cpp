@@ -78,7 +78,7 @@ POINT g_dragStart{};
 int g_dragIndex=LB_ERR;
 bool g_dragStarted=false;
 
-struct FatItem { std::wstring name; bool dir=false; std::uint32_t cluster=0; std::uint32_t size=0; };
+struct FatItem { std::wstring name; bool dir=false; std::uint32_t cluster=0; std::uint32_t size=0; std::array<BYTE,11> shortName{}; };
 struct FatState {
  bool mounted=false, root=true, fat32=false;
  std::uint64_t volumeOffset=0, bpbOffset=0, partitionEntryOffset=0;
@@ -289,11 +289,17 @@ void UpdateImageUi()
 std::uint16_t Le16(const BYTE* p) { return static_cast<std::uint16_t>(p[0] | (static_cast<std::uint16_t>(p[1])<<8)); }
 std::uint64_t FatOffset(std::uint32_t sector) { return g_image.dataOffset+g_fat.volumeOffset+static_cast<std::uint64_t>(sector)*512; }
 std::wstring FatName(const BYTE* e) {
- std::wstring n, x;
- for(int i=0;i<8 && e[i]!=' ';++i) n.push_back(static_cast<wchar_t>(e[i]));
- for(int i=8;i<11 && e[i]!=' ';++i) x.push_back(static_cast<wchar_t>(e[i]));
- if(!x.empty()) n+=L"."+x;
- return n;
+ std::wstring n,x;for(int i=0;i<8&&e[i]!=' ';++i)n.push_back(static_cast<wchar_t>(e[i]));
+ for(int i=8;i<11&&e[i]!=' ';++i)x.push_back(static_cast<wchar_t>(e[i]));
+ if(!x.empty())n+=L"."+x;if(!n.empty()&&n[0]==0x05)n[0]=0xE5;return n;
+}
+BYTE FatLfnChecksum(const BYTE n[11]){BYTE s=0;for(unsigned i=0;i<11;++i)s=static_cast<BYTE>(((s&1)?0x80:0)+(s>>1)+n[i]);return s;}
+std::wstring FatDecodeLfn(const std::vector<std::array<BYTE,32>>& entries,const BYTE shortName[11]){
+ if(entries.empty())return {};std::array<wchar_t,260> chars{};chars.fill(0xFFFF);
+ static const unsigned at[13]={1,3,5,7,9,14,16,18,20,22,24,28,30};
+ for(const auto& e:entries){if(e[11]!=0x0F||e[13]!=FatLfnChecksum(shortName))return {};unsigned ord=e[0]&0x1F;if(!ord||ord>20)return {};
+  for(unsigned j=0;j<13;++j)chars[(ord-1)*13+j]=static_cast<wchar_t>(Le16(e.data()+at[j]));}
+ std::wstring out;for(wchar_t c:chars){if(c==0||c==0xFFFF)break;out.push_back(c);}return out;
 }
 bool FatChain(std::uint32_t first,std::vector<std::uint32_t>& chain) {
  chain.clear(); if(first<2 || !g_fat.spc) return false;
@@ -326,15 +332,18 @@ bool FatReadDir(bool root,std::uint32_t first) {
    if(!ImageReadAt(FatOffset(sec),data.data()+i*cb,static_cast<DWORD>(cb))) return false;
   }
  }
- g_fat.items.clear();
+ g_fat.items.clear();std::vector<std::array<BYTE,32>> lfn;
  for(std::size_t o=0;o+32<=data.size();o+=32) {
   const BYTE* e=data.data()+o;
   if(e[0]==0) break;
-  if(e[0]==0xE5 || e[11]==0x0F || (e[11]&0x08)) continue;
-  FatItem it; it.name=FatName(e); it.dir=(e[11]&0x10)!=0;
-  it.cluster=Le16(e+26); if(g_fat.fat32) it.cluster|=static_cast<std::uint32_t>(Le16(e+20))<<16;
+  if(e[0]==0xE5){lfn.clear();continue;}
+  if(e[11]==0x0F){std::array<BYTE,32> q{};memcpy(q.data(),e,32);if(e[0]&0x40)lfn.clear();lfn.push_back(q);continue;}
+  if(e[11]&0x08){lfn.clear();continue;}
+  FatItem it;it.name=FatDecodeLfn(lfn,e);if(it.name.empty())it.name=FatName(e);lfn.clear();
+  memcpy(it.shortName.data(),e,11);it.dir=(e[11]&0x10)!=0;it.cluster=Le16(e+26);
+  if(g_fat.fat32)it.cluster|=static_cast<std::uint32_t>(Le16(e+20))<<16;
   it.size=ReadLe32(e+28);
-  if(it.name.empty() || it.name==L"." || it.name==L"..") continue;
+  if(it.name.empty()||it.name==L"."||it.name==L"..")continue;
   g_fat.items.push_back(std::move(it));
  }
  g_fat.root=root; g_fat.current=root?(g_fat.fat32?g_fat.rootCluster:0):first;
@@ -510,25 +519,64 @@ bool FatEnsureCapacity(std::size_t requiredClusters,std::wstring& error){
  return true;
 }
 bool FatAlloc(std::size_t n,std::vector<std::uint16_t>& ch){ch.clear();if(!n)return true;std::uint32_t max=(g_fat.total-g_fat.dataStart)/g_fat.spc+1;for(std::uint32_t c=2;c<=max&&ch.size()<n;++c)if(FatGet((std::uint16_t)c)==0)ch.push_back((std::uint16_t)c);if(ch.size()!=n){ch.clear();return false;}for(std::size_t i=0;i<ch.size();++i)if(!FatSet(ch[i],i+1<ch.size()?ch[i+1]:0xFFFF))return false;return true;}
-bool FatShort(const std::wstring& name,BYTE out[11]){std::fill(out,out+11,' ');auto d=name.find_last_of(L'.');auto b=name.substr(0,d),e=d==std::wstring::npos?L"":name.substr(d+1);if(b.empty()||b.size()>8||e.size()>3)return false;auto ok=[](wchar_t c){return c>=33&&c<=126&&c!=L'"'&&c!=L'*'&&c!=L'+'&&c!=L','&&c!=L'/'&&c!=L':'&&c!=L';'&&c!=L'<'&&c!=L'='&&c!=L'>'&&c!=L'?'&&c!=L'['&&c!=L'\\'&&c!=L']'&&c!=L'|';};for(size_t i=0;i<b.size();++i){if(!ok(b[i]))return false;out[i]=(BYTE)towupper(b[i]);}for(size_t i=0;i<e.size();++i){if(!ok(e[i]))return false;out[8+i]=(BYTE)towupper(e[i]);}return true;}
-bool FatAddEntry(const BYTE ent[32]){
- std::vector<std::uint64_t> slots;
- if(g_fat.root&&!g_fat.fat32){
-  for(std::uint32_t i=0;i<g_fat.rootSectors*16;++i)slots.push_back(FatOffset(g_fat.rootStart)+(std::uint64_t)i*32);
- }else{
-  const std::uint32_t first=g_fat.root?g_fat.rootCluster:g_fat.current;
-  std::vector<std::uint32_t> ch;if(!FatChain(first,ch))return false;
-  for(auto c:ch){
-   const auto sec=g_fat.dataStart+(c-2)*g_fat.spc;
-   for(unsigned i=0;i<g_fat.spc*16;++i)slots.push_back(FatOffset(sec)+(std::uint64_t)i*32);
-  }
+bool FatShort(const std::wstring& name,BYTE out[11]){
+ std::fill(out,out+11,' ');auto d=name.find_last_of(L'.');auto b=name.substr(0,d),e=d==std::wstring::npos?L"":name.substr(d+1);
+ if(b.empty()||b.size()>8||e.size()>3)return false;
+ auto ok=[](wchar_t c){return c>=33&&c<=126&&c!=L'"'&&c!=L'*'&&c!=L'+'&&c!=L','&&c!=L'/'&&c!=L':'&&c!=L';'&&c!=L'<'&&c!=L'='&&c!=L'>'&&c!=L'?'&&c!=L'['&&c!=L'\\'&&c!=L']'&&c!=L'|';};
+ for(size_t i=0;i<b.size();++i){if(!ok(b[i]))return false;out[i]=static_cast<BYTE>(towupper(b[i]));}
+ for(size_t i=0;i<e.size();++i){if(!ok(e[i]))return false;out[8+i]=static_cast<BYTE>(towupper(e[i]));}return true;
+}
+bool FatMakeShortAlias(const std::wstring& name,BYTE out[11]){
+ BYTE q[11]{};if(FatShort(name,q)){bool used=false;for(const auto& it:g_fat.items)if(!memcmp(it.shortName.data(),q,11)){used=true;break;}if(!used){memcpy(out,q,11);return true;}}
+ std::wstring base,ext;auto dot=name.find_last_of(L'.');
+ for(wchar_t c:name.substr(0,dot))if(iswalnum(c)&&c<128)base.push_back(static_cast<wchar_t>(towupper(c)));
+ if(dot!=std::wstring::npos)for(wchar_t c:name.substr(dot+1))if(iswalnum(c)&&c<128)ext.push_back(static_cast<wchar_t>(towupper(c)));
+ if(base.empty())base=L"FILE";if(ext.size()>3)ext.resize(3);
+ for(unsigned n=1;n<1000000;++n){auto tail=L"~"+std::to_wstring(n);size_t keep=8-tail.size();std::fill(out,out+11,' ');
+  for(size_t i=0;i<(std::min)(keep,base.size());++i)out[i]=static_cast<BYTE>(base[i]);memcpy(out+keep,tail.data(),tail.size());
+  for(size_t i=0;i<ext.size();++i)out[8+i]=static_cast<BYTE>(ext[i]);
+  bool used=false;for(const auto& it:g_fat.items)if(!memcmp(it.shortName.data(),out,11)){used=true;break;}if(!used)return true;
+ }return false;
+}
+std::vector<std::array<BYTE,32>> FatBuildEntries(const std::wstring& name,const BYTE sn[11],const BYTE shortEntry[32]){
+ std::vector<std::array<BYTE,32>> out;BYTE q[11]{};
+ if(FatShort(name,q)&&!memcmp(q,sn,11)){std::array<BYTE,32> e{};memcpy(e.data(),shortEntry,32);out.push_back(e);return out;}
+ if(name.size()>255)return out;const size_t count=(name.size()+1+12)/13;const BYTE sum=FatLfnChecksum(sn);
+ static const unsigned at[13]={1,3,5,7,9,14,16,18,20,22,24,28,30};
+ for(size_t ord=count;ord>=1;--ord){std::array<BYTE,32> e{};e.fill(0xFF);e[0]=static_cast<BYTE>(ord|(ord==count?0x40:0));e[11]=0x0F;e[12]=0;e[13]=sum;e[26]=e[27]=0;
+  for(unsigned j=0;j<13;++j){size_t k=(ord-1)*13+j;wchar_t c=k<name.size()?name[k]:(k==name.size()?0:0xFFFF);e[at[j]]=static_cast<BYTE>(c);e[at[j]+1]=static_cast<BYTE>(c>>8);}
+  out.push_back(e);
  }
- BYTE old[32];
- for(auto off:slots){
-  if(!ImageReadAt(off,old,32))return false;
-  if(old[0]==0||old[0]==0xE5)return ImageWriteAt(off,ent,32);
+ std::array<BYTE,32> se{};memcpy(se.data(),shortEntry,32);out.push_back(se);return out;
+}
+bool FatAddEntries(const std::vector<std::array<BYTE,32>>& entries,std::wstring& error){
+ std::vector<std::uint64_t> slots;const bool fixedRoot=g_fat.root&&!g_fat.fat32;
+ if(fixedRoot){for(std::uint32_t i=0;i<g_fat.rootSectors*16;++i)slots.push_back(FatOffset(g_fat.rootStart)+(std::uint64_t)i*32);}
+ else{
+  const auto first=g_fat.root?g_fat.rootCluster:g_fat.current;std::vector<std::uint32_t> chain;
+  if(!FatChain(first,chain)){error=L"Cannot read current directory chain.";return false;}
+  const size_t cb=static_cast<size_t>(g_fat.spc)*512;
+  for(auto c:chain){auto off=FatOffset(g_fat.dataStart+(c-2)*g_fat.spc);for(size_t j=0;j<cb/32;++j)slots.push_back(off+j*32);}
  }
- return false;
+ auto findRun=[&]()->size_t{BYTE e[32];size_t run=0;for(size_t i=0;i<slots.size();++i){if(!ImageReadAt(slots[i],e,32))return SIZE_MAX;if(e[0]==0||e[0]==0xE5)++run;else run=0;if(run>=entries.size())return i+1-run;}return SIZE_MAX;};
+ size_t start=findRun();
+ if(start==SIZE_MAX&&!fixedRoot){
+  const auto first=g_fat.root?g_fat.rootCluster:g_fat.current;std::vector<std::uint32_t> chain;
+  if(!FatChain(first,chain)){error=L"Cannot read directory chain.";return false;}
+  const size_t cb=static_cast<size_t>(g_fat.spc)*512,per=cb/32;
+  const size_t add=(entries.size()+per-1)/per;std::vector<std::uint32_t> extra;
+  if(g_fat.fat32){if(!FatAlloc32(add,extra)){error=L"No free clusters to extend directory.";return false;}}
+  else{std::vector<std::uint16_t> q;if(!FatAlloc(add,q)){error=L"No free clusters to extend directory.";return false;}extra.assign(q.begin(),q.end());}
+  bool linked=g_fat.fat32?FatSet32(chain.back(),extra.front()):FatSet(static_cast<std::uint16_t>(chain.back()),static_cast<std::uint16_t>(extra.front()));
+  if(!linked){error=L"Cannot link extended directory.";return false;}
+  std::vector<BYTE> zero(cb,0);
+  for(auto c:extra){auto off=FatOffset(g_fat.dataStart+(c-2)*g_fat.spc);if(!ImageWriteAt(off,zero.data(),static_cast<DWORD>(cb))){error=L"Cannot initialize directory extension.";return false;}for(size_t j=0;j<per;++j)slots.push_back(off+j*32);}
+  start=findRun();
+ }
+ if(start==SIZE_MAX){error=fixedRoot?L"FAT16 fixed root directory is full.":L"No contiguous directory entry range available.";return false;}
+ for(size_t j=0;j<entries.size();++j)if(!ImageWriteAt(slots[start+j],entries[j].data(),32)){error=L"Directory entry write failed.";return false;}
+ if(start+entries.size()<slots.size()){BYTE e[32]{};if(!ImageWriteAt(slots[start+entries.size()],e,32))return false;}
+ return true;
 }
 bool FatImportFile(const std::wstring& path,std::wstring& error){
  HANDLE f=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
