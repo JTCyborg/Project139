@@ -181,6 +181,30 @@ void UpdateEmptyUi()
     if (g_contentsList) SendMessageW(g_contentsList, LB_RESETCONTENT, 0, 0);
 }
 
+void UpdateDiskPanels(){
+ if(!g_image.IsOpen())return;
+ const double capacityMiB=static_cast<double>(g_image.sectorCount*kSectorSize)/(1024.0*1024.0);
+ std::wostringstream info;
+ info<<L"  Disk information\r\n\r\n  File: "<<FileNameOnly(g_image.path)
+     <<L"\r\n  Format: "<<g_image.format<<L"\r\n  Data offset: "<<HexValue(g_image.dataOffset,8)
+     <<L"\r\n  File size: "<<g_image.fileSize<<L" bytes\r\n  Capacity: "<<std::fixed<<std::setprecision(2)
+     <<capacityMiB<<L" MiB\r\n  Sector size: 512 bytes\r\n  Total sectors: "<<g_image.sectorCount
+     <<L"\r\n  MBR: "<<(g_image.hasMbr?L"Valid signature (55AA)":L"Not detected");
+ SetPanelText(g_diskInfoPanel,info.str());
+ std::wostringstream parts;
+ parts<<L"  Partitions\r\n\r\n";
+ if(g_image.partitions.empty())parts<<L"  No partition entries were found.";
+ else{
+  parts<<L"  #   Type                 Start LBA       Sectors       Size MiB\r\n  ----------------------------------------------------------------\r\n";
+  for(const auto& p:g_image.partitions){
+   const double mib=static_cast<double>(p.sectorCount)*kSectorSize/(1024.0*1024.0);
+   parts<<L"  "<<p.index<<L"   "<<std::left<<std::setw(20)<<PartitionTypeName(p.type)
+        <<std::right<<std::setw(12)<<p.firstLba<<std::setw(14)<<p.sectorCount
+        <<std::setw(13)<<std::fixed<<std::setprecision(2)<<mib<<L"\r\n";
+  }
+ }
+ SetPanelText(g_partitionsPanel,parts.str());
+}
 void UpdateImageUi()
 {
     if (!g_image.IsOpen())
@@ -388,11 +412,9 @@ bool FatEnsureCapacity(std::size_t requiredClusters,std::wstring& error){
  const std::uint64_t newEnd=static_cast<std::uint64_t>(g_fat.partitionStart)+newTotal;
  std::uint64_t partitionLimit=0xFFFFFFFFull;
  for(const auto& p:g_image.partitions){
-  if(p.index==0 || p.index==g_image.partitions.front().index){} 
   if(p.firstLba>g_fat.partitionStart)partitionLimit=(std::min<std::uint64_t>)(partitionLimit,p.firstLba);
  }
  if(newEnd>partitionLimit){error=L"Cannot expand FAT16 partition: another partition occupies the following disk area.";return false;}
- const std::uint64_t currentEnd=static_cast<std::uint64_t>(g_fat.partitionStart)+g_fat.partitionSectors;
  const std::uint64_t requiredDiskSectors=(std::max)(g_image.sectorCount,newEnd);
  if(newEnd>g_image.sectorCount && newEnd>partitionLimit){error=L"Not enough contiguous disk space after the FAT16 partition.";return false;}
  if(requiredDiskSectors>g_image.sectorCount){
@@ -403,6 +425,7 @@ bool FatEnsureCapacity(std::size_t requiredClusters,std::wstring& error){
   }
   g_image.fileSize=newFileSize;
   g_image.sectorCount=requiredDiskSectors;
+  g_dirty=true;
  }
  BYTE partSize[4]{static_cast<BYTE>(newTotal),static_cast<BYTE>(newTotal>>8),static_cast<BYTE>(newTotal>>16),static_cast<BYTE>(newTotal>>24)};
  if(!ImageWriteAt(g_fat.partitionEntryOffset+12,partSize,4)){error=L"Cannot update the MBR partition size.";return false;}
@@ -415,7 +438,7 @@ bool FatEnsureCapacity(std::size_t requiredClusters,std::wstring& error){
  }else if(!ImageWriteAt(g_fat.bpbOffset+32,bpbTotal,4)){error=L"Cannot update FAT16 BPB size.";return false;}
  g_fat.total=newTotal;g_fat.partitionSectors=newTotal;
  for(auto& p:g_image.partitions)if(p.index!=0&&p.firstLba==g_fat.partitionStart&&p.sectorCount!=0){p.sectorCount=newTotal;break;}
- (void)currentEnd;
+ UpdateDiskPanels();
  return true;
 }
 bool FatAlloc(std::size_t n,std::vector<std::uint16_t>& ch){ch.clear();if(!n)return true;std::uint32_t max=(g_fat.total-g_fat.dataStart)/g_fat.spc+1;for(std::uint32_t c=2;c<=max&&ch.size()<n;++c)if(FatGet((std::uint16_t)c)==0)ch.push_back((std::uint16_t)c);if(ch.size()!=n){ch.clear();return false;}for(std::size_t i=0;i<ch.size();++i)if(!FatSet(ch[i],i+1<ch.size()?ch[i+1]:0xFFFF))return false;return true;}
@@ -441,9 +464,13 @@ LRESULT CALLBACK ListSubclass(HWND h,UINT m,WPARAM w,LPARAM l,UINT_PTR,DWORD_PTR
 
 void CloseImage()
 {
+    if(g_image.IsOpen() && g_dirty && g_image.fileSize>g_image.originalFileSize){
+        LARGE_INTEGER end{};end.QuadPart=static_cast<LONGLONG>(g_image.originalFileSize);
+        SetFilePointerEx(g_image.file,end,nullptr,FILE_BEGIN);
+        SetEndOfFile(g_image.file);
+    }
     if (g_image.IsOpen())
         CloseHandle(g_image.file);
-    if(g_image.IsOpen() && g_dirty && g_image.fileSize>g_image.originalFileSize){LARGE_INTEGER end{};end.QuadPart=static_cast<LONGLONG>(g_image.originalFileSize);SetFilePointerEx(g_image.file,end,nullptr,FILE_BEGIN);SetEndOfFile(g_image.file);}
     g_image = DiskImage{};
     g_fat = FatState{};
     g_overlay.clear(); g_dirty=false;
