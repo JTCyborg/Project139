@@ -6,6 +6,7 @@
 #include <commctrl.h>
 #include <windowsx.h>
 #include <cwctype>
+#include <cwchar>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <objbase.h>
