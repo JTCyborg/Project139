@@ -78,7 +78,7 @@ POINT g_dragStart{};
 int g_dragIndex=LB_ERR;
 bool g_dragStarted=false;
 
-struct FatItem { std::wstring name; bool dir=false; std::uint32_t cluster=0; std::uint32_t size=0; std::array<BYTE,11> shortName{}; };
+struct FatItem { std::wstring name; bool dir=false; std::uint32_t cluster=0; std::uint32_t size=0; };
 struct FatState {
  bool mounted=false, root=true, fat32=false;
  std::uint64_t volumeOffset=0, bpbOffset=0, partitionEntryOffset=0;
@@ -96,14 +96,450 @@ std::wstring g_fatMountDiagnostic;
 
 bool FatMount(const PartitionInfo& p);
 void FatRefresh();
+bool FatImportFile(const std::wstring&,std::wstring&);
+bool FatExportToTemp(const FatItem&,std::wstring&,std::wstring&);
+bool SaveOverlay();
+
+std::wstring FileNameOnly(const std::wstring& path)
+{
+    const std::size_t slash = path.find_last_of(L"\\/");
+    return slash == std::wstring::npos ? path : path.substr(slash + 1);
+}
+
+std::wstring HexValue(std::uint64_t value, unsigned width)
+{
+    std::wostringstream out;
+    out << L"0x" << std::uppercase << std::hex
+        << std::setw(width) << std::setfill(L'0') << value;
+    return out.str();
+}
+
+std::uint32_t ReadLe32(const BYTE* p)
+{
+    return static_cast<std::uint32_t>(p[0])
+        | (static_cast<std::uint32_t>(p[1]) << 8)
+        | (static_cast<std::uint32_t>(p[2]) << 16)
+        | (static_cast<std::uint32_t>(p[3]) << 24);
+}
+
+std::wstring PartitionTypeName(BYTE type)
+{
+    switch (type)
+    {
+    case 0x01: return L"FAT12";
+    case 0x04: return L"FAT16 (<32 MB)";
+    case 0x06: return L"FAT16";
+    case 0x0B: return L"FAT32";
+    case 0x0C: return L"FAT32 (LBA)";
+    case 0x0E: return L"FAT16 (LBA)";
+    case 0x07: return L"NTFS / exFAT";
+    case 0x82: return L"Linux swap";
+    case 0x83: return L"Linux";
+    case 0xEE: return L"GPT protective";
+    default: return type == 0 ? L"Empty" : L"Unknown";
+    }
+}
+
+bool ReadAt(HANDLE file, std::uint64_t offset, void* buffer, DWORD bytes)
+{
+    LARGE_INTEGER position{};
+    position.QuadPart = static_cast<LONGLONG>(offset);
+    if (!SetFilePointerEx(file, position, nullptr, FILE_BEGIN))
+        return false;
+
+    DWORD readBytes = 0;
+    return ReadFile(file, buffer, bytes, &readBytes, nullptr) && readBytes == bytes;
+}
+
+bool ImageReadAt(std::uint64_t off,void* buf,DWORD bytes) {
+ if(!ReadAt(g_image.file,off,buf,bytes)) return false;
+ BYTE* p=(BYTE*)buf; auto pos=off; DWORD left=bytes;
+ while(left){auto sec=pos/512; DWORD in=(DWORD)(pos%512),n=(std::min)(left,512-in); auto it=g_overlay.find(sec); if(it!=g_overlay.end()) std::memcpy(p,it->second.data()+in,n); p+=n;pos+=n;left-=n;} return true;
+}
+bool ImageWriteAt(std::uint64_t off,const void* buf,DWORD bytes) {
+ const BYTE* p=(const BYTE*)buf; auto pos=off; DWORD left=bytes;
+ while(left){auto sec=pos/512;DWORD in=(DWORD)(pos%512),n=(std::min)(left,512-in);auto it=g_overlay.find(sec);if(it==g_overlay.end()){std::array<BYTE,512>b{};if(!ReadAt(g_image.file,sec*512,b.data(),512))return false;it=g_overlay.emplace(sec,b).first;}std::memcpy(it->second.data()+in,p,n);p+=n;pos+=n;left-=n;}g_dirty=true;return true;
+}
+bool SaveOverlay() {
+ for(auto&e:g_overlay){LARGE_INTEGER p{};p.QuadPart=(LONGLONG)(e.first*512);if(!SetFilePointerEx(g_image.file,p,nullptr,FILE_BEGIN))return false;DWORD n=0;if(!WriteFile(g_image.file,e.second.data(),512,&n,nullptr)||n!=512)return false;}
+ if(!FlushFileBuffers(g_image.file))return false;g_overlay.clear();g_dirty=false;g_image.originalFileSize=g_image.fileSize;return true;
+}
+void SetPanelText(HWND panel, const std::wstring& text)
+{
+    if (panel)
+        SetWindowTextW(panel, text.c_str());
+}
+
+void UpdateEmptyUi()
+{
+    SetPanelText(g_imagesPanel, L"  Attached images\r\n\r\n  No image is open.");
+    SetPanelText(g_diskInfoPanel,
+        L"  Disk information\r\n\r\n  File: -\r\n  Format: -\r\n"
+        L"  Data offset: -\r\n  Capacity: -\r\n  Sector size: 512 bytes\r\n"
+        L"  Total sectors: -\r\n  MBR: -");
+    SetPanelText(g_partitionsPanel,
+        L"  Partitions\r\n\r\n  Open a disk image to inspect its partition table.");
+    SetPanelText(g_statusBar, L"Ready  |  No image  |  Read-only");
+    if (g_contentsList) SendMessageW(g_contentsList, LB_RESETCONTENT, 0, 0);
+}
+
+void UpdateDiskPanels(){
+ if(!g_image.IsOpen())return;
+ const double capacityMiB=static_cast<double>(g_image.sectorCount*kSectorSize)/(1024.0*1024.0);
+ std::wostringstream info;
+ info<<L"  Disk information\r\n\r\n  File: "<<FileNameOnly(g_image.path)
+     <<L"\r\n  Format: "<<g_image.format<<L"\r\n  Data offset: "<<HexValue(g_image.dataOffset,8)
+     <<L"\r\n  File size: "<<g_image.fileSize<<L" bytes\r\n  Capacity: "<<std::fixed<<std::setprecision(2)
+     <<capacityMiB<<L" MiB\r\n  Sector size: 512 bytes\r\n  Total sectors: "<<g_image.sectorCount
+     <<L"\r\n  MBR: "<<(g_image.hasMbr?L"Valid signature (55AA)":L"Not detected");
+ SetPanelText(g_diskInfoPanel,info.str());
+ std::wostringstream parts;
+ parts<<L"  Partitions\r\n\r\n";
+ if(g_image.partitions.empty())parts<<L"  No partition entries were found.";
+ else{
+  parts<<L"  #   Type                 Start LBA       Sectors       Size MiB\r\n  ----------------------------------------------------------------\r\n";
+  for(const auto& p:g_image.partitions){
+   const double mib=static_cast<double>(p.sectorCount)*kSectorSize/(1024.0*1024.0);
+   parts<<L"  "<<p.index<<L"   "<<std::left<<std::setw(20)<<PartitionTypeName(p.type)
+        <<std::right<<std::setw(12)<<p.firstLba<<std::setw(14)<<p.sectorCount
+        <<std::setw(13)<<std::fixed<<std::setprecision(2)<<mib<<L"\r\n";
+  }
+ }
+ SetPanelText(g_partitionsPanel,parts.str());
+}
+void UpdateImageUi()
+{
+    if (!g_image.IsOpen())
+    {
+        UpdateEmptyUi();
+        return;
+    }
+
+    std::wostringstream images;
+    images << L"  Attached images\r\n\r\n  " << FileNameOnly(g_image.path)
+           << L"\r\n\r\n  [Active]";
+    SetPanelText(g_imagesPanel, images.str());
+
+    const double capacityMiB =
+        static_cast<double>(g_image.sectorCount * kSectorSize) / (1024.0 * 1024.0);
+
+    std::wostringstream info;
+    info << L"  Disk information\r\n\r\n"
+         << L"  File: " << FileNameOnly(g_image.path) << L"\r\n"
+         << L"  Format: " << g_image.format << L"\r\n"
+         << L"  Data offset: " << HexValue(g_image.dataOffset, 8) << L"\r\n"
+         << L"  File size: " << g_image.fileSize << L" bytes\r\n"
+         << L"  Capacity: " << std::fixed << std::setprecision(2)
+         << capacityMiB << L" MiB\r\n"
+         << L"  Sector size: 512 bytes\r\n"
+         << L"  Total sectors: " << g_image.sectorCount << L"\r\n"
+         << L"  MBR: " << (g_image.hasMbr ? L"Valid signature (55AA)" : L"Not detected");
+    SetPanelText(g_diskInfoPanel, info.str());
+
+    std::wostringstream partitions;
+    partitions << L"  Partitions\r\n\r\n";
+    if (!g_image.hasMbr)
+    {
+        partitions << L"  No valid MBR signature at virtual LBA 0.";
+    }
+    else if (g_image.partitions.empty())
+    {
+        partitions << L"  MBR is present, but no partition entries were found.";
+    }
+    else
+    {
+        partitions << L"  #   Type                 Start LBA       Sectors       Size MiB\r\n"
+                   << L"  ----------------------------------------------------------------\r\n";
+        for (const PartitionInfo& p : g_image.partitions)
+        {
+            const double sizeMiB =
+                static_cast<double>(p.sectorCount) * kSectorSize / (1024.0 * 1024.0);
+            partitions << L"  " << p.index << L"   "
+                       << std::left << std::setw(20) << PartitionTypeName(p.type)
+                       << std::right << std::setw(12) << p.firstLba
+                       << std::setw(14) << p.sectorCount
+                       << std::setw(13) << std::fixed << std::setprecision(2)
+                       << sizeMiB << L"\r\n";
+        }
+    }
+    SetPanelText(g_partitionsPanel, partitions.str());
+
+    g_fat = FatState{};
+    g_fatMountDiagnostic.clear();
+    bool fatFound = false;
+    for (const PartitionInfo& p : g_image.partitions)
+        if ((p.type == 0x04 || p.type == 0x06 || p.type == 0x0E || p.type == 0x0B || p.type == 0x0C) && FatMount(p)) { fatFound = true; break; }
+    if (fatFound) FatRefresh();
+    else if (g_contentsList) {
+        SendMessageW(g_contentsList, LB_RESETCONTENT, 0, 0);
+        std::wostringstream diag;
+        diag << L"No supported FAT16/FAT32 partition mounted.\r\n"
+             << L"MBR file offset: " << HexValue(g_image.mbrOffset, 8) << L"\r\n"
+             << L"Data offset: " << HexValue(g_image.dataOffset, 8) << L"\r\n"
+             << L"FAT mount diagnostic: " << (g_fatMountDiagnostic.empty() ? L"No FAT partition candidate was attempted." : g_fatMountDiagnostic);
+        const std::wstring message = diag.str();
+        SendMessageW(g_contentsList, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(message.c_str()));
+    }
+
+    SetPanelText(g_statusBar,L"Ready  |  "+g_image.format+L"  |  "+(g_dirty?L"Modified - File > Save":L"FAT16/FAT32 - drag files in/out"));
+}
+
+
+
+std::uint16_t Le16(const BYTE* p) { return static_cast<std::uint16_t>(p[0] | (static_cast<std::uint16_t>(p[1])<<8)); }
+std::uint64_t FatOffset(std::uint32_t sector) { return g_image.dataOffset+g_fat.volumeOffset+static_cast<std::uint64_t>(sector)*512; }
+std::wstring FatName(const BYTE* e) {
+ std::wstring n, x;
+ for(int i=0;i<8 && e[i]!=' ';++i) n.push_back(static_cast<wchar_t>(e[i]));
+ for(int i=8;i<11 && e[i]!=' ';++i) x.push_back(static_cast<wchar_t>(e[i]));
+ if(!x.empty()) n+=L"."+x;
+ return n;
+}
+bool FatChain(std::uint32_t first,std::vector<std::uint32_t>& chain) {
+ chain.clear(); if(first<2 || !g_fat.spc) return false;
+ const std::uint32_t limit=(g_fat.total-g_fat.dataStart)/g_fat.spc;
+ std::uint32_t cl=first;
+ for(std::uint32_t i=0;i<limit;++i) {
+  if(g_fat.fat32 ? cl>=0x0FFFFFF8u : cl>=0xFFF8u) return !chain.empty();
+  if(cl<2 || (g_fat.fat32 ? cl==0x0FFFFFF7u : cl==0xFFF7u) || cl>limit+1) return false;
+  chain.push_back(cl); BYTE b[4]{};
+  const std::uint32_t entrySize=g_fat.fat32?4u:2u;
+  if(!ImageReadAt(FatOffset(g_fat.fatStart)+static_cast<std::uint64_t>(cl)*entrySize,b,entrySize)) return false;
+  cl=g_fat.fat32?(ReadLe32(b)&0x0FFFFFFFu):Le16(b);
+ }
+ return false;
+}
+bool FatReadDir(bool root,std::uint32_t first) {
+ std::vector<BYTE> data;
+ if(root && !g_fat.fat32) {
+  data.resize(static_cast<std::size_t>(g_fat.rootSectors)*512);
+  if(!ImageReadAt(FatOffset(g_fat.rootStart),data.data(),static_cast<DWORD>(data.size()))) return false;
+ } else {
+  const std::uint32_t startCluster=root?g_fat.rootCluster:first;
+  std::vector<std::uint32_t> chain;
+  if(!FatChain(startCluster,chain)) return false;
+  const std::size_t cb=static_cast<std::size_t>(g_fat.spc)*512;
+  if(cb==0 || chain.size()>64u*1024u*1024u/cb) return false;
+  data.resize(cb*chain.size());
+  for(std::size_t i=0;i<chain.size();++i) {
+   const std::uint32_t sec=g_fat.dataStart+(chain[i]-2)*g_fat.spc;
+   if(!ImageReadAt(FatOffset(sec),data.data()+i*cb,static_cast<DWORD>(cb))) return false;
+  }
+ }
+ g_fat.items.clear();
+ for(std::size_t o=0;o+32<=data.size();o+=32) {
+  const BYTE* e=data.data()+o;
+  if(e[0]==0) break;
+  if(e[0]==0xE5 || e[11]==0x0F || (e[11]&0x08)) continue;
+  FatItem it; it.name=FatName(e); it.dir=(e[11]&0x10)!=0;
+  it.cluster=Le16(e+26); if(g_fat.fat32) it.cluster|=static_cast<std::uint32_t>(Le16(e+20))<<16;
+  it.size=ReadLe32(e+28);
+  if(it.name.empty() || it.name==L"." || it.name==L"..") continue;
+  g_fat.items.push_back(std::move(it));
+ }
+ g_fat.root=root; g_fat.current=root?(g_fat.fat32?g_fat.rootCluster:0):first;
+ return true;
+}
+bool FatMount(const PartitionInfo& p) {
+ auto fail=[](const std::wstring& why){ g_fatMountDiagnostic=why; return false; };
+ BYTE b[512]{};
+ const std::uint64_t vo=static_cast<std::uint64_t>(p.firstLba)*kSectorSize;
+ const std::uint64_t bpbFileOffset=g_image.dataOffset+vo;
+ if(!ImageReadAt(bpbFileOffset,b,512)) {
+  std::wostringstream d; d<<L"Cannot read partition boot sector at file offset "<<HexValue(bpbFileOffset,8)<<L".";
+  return fail(d.str());
+ }
+ if(b[510]!=0x55 || b[511]!=0xAA) {
+  std::wostringstream d; d<<L"No 55AA signature at partition boot sector "<<HexValue(bpbFileOffset,8)
+    <<L" (found "<<HexValue(b[510],2)<<L" "<<HexValue(b[511],2)<<L").";
+  return fail(d.str());
+ }
+ FatState s; s.volumeOffset=vo; s.bpbOffset=bpbFileOffset;
+ s.partitionStart=p.firstLba; s.partitionSectors=p.sectorCount;
+ s.partitionEntryOffset=g_image.mbrOffset+446+static_cast<std::uint64_t>(p.index-1)*16;
+ const std::uint16_t bps=Le16(b+11), reserved=Le16(b+14);
+ s.spc=b[13]; s.fats=b[16]; s.rootEntries=Le16(b+17);
+ const std::uint16_t fat16=Le16(b+22);
+ s.total=Le16(b+19); if(!s.total) s.total=ReadLe32(b+32);
+ s.fat32=(s.rootEntries==0 && fat16==0 && ReadLe32(b+36)!=0);
+ s.sectorsPerFat=s.fat32?ReadLe32(b+36):fat16;
+ if(s.fat32) s.rootCluster=ReadLe32(b+44)&0x0FFFFFFFu;
+ if(bps!=512 || !s.spc || (s.spc&(s.spc-1)) || !reserved || !s.fats || !s.sectorsPerFat || !s.total || s.total>p.sectorCount) {
+  std::wostringstream d; d<<L"Invalid BPB: BPS="<<bps<<L", SPC="<<static_cast<unsigned>(s.spc)
+   <<L", Reserved="<<reserved<<L", FATs="<<static_cast<unsigned>(s.fats)
+   <<L", FAT sectors="<<s.sectorsPerFat<<L", Total="<<s.total
+   <<L", Partition sectors="<<p.sectorCount<<L".";
+  return fail(d.str());
+ }
+ if(!s.fat32 && !s.rootEntries) return fail(L"FAT16 BPB has zero root-directory entries.");
+ s.fatStart=reserved; s.rootStart=reserved+static_cast<std::uint32_t>(s.fats)*s.sectorsPerFat;
+ s.rootSectors=(static_cast<std::uint32_t>(s.rootEntries)*32+511)/512;
+ s.dataStart=s.rootStart+(s.fat32?0:s.rootSectors);
+ if(s.dataStart>=s.total || (s.fat32 && s.rootCluster<2)) {
+  std::wostringstream d; d<<L"Invalid FAT layout: dataStart="<<s.dataStart<<L", total="<<s.total
+   <<L", FAT32 root cluster="<<s.rootCluster<<L".";
+  return fail(d.str());
+ }
+ const std::uint32_t clusters=(s.total-s.dataStart)/s.spc;
+ if(s.fat32 ? clusters<65525 : (clusters<4085 || clusters>=65525)) {
+  std::wostringstream d; d<<(s.fat32?L"FAT32 cluster count below 65525: ":L"FAT16 cluster count outside 4085..65524: ")<<clusters<<L".";
+  return fail(d.str());
+ }
+ const std::uint64_t fatEntries=static_cast<std::uint64_t>(s.sectorsPerFat)*512/(s.fat32?4:2);
+ if(fatEntries<static_cast<std::uint64_t>(clusters)+2) {
+  std::wostringstream d; d<<L"FAT too small: entries="<<fatEntries<<L", required="<<(static_cast<std::uint64_t>(clusters)+2)<<L".";
+  return fail(d.str());
+ }
+ s.mounted=true; g_fat=std::move(s);
+ if(!FatReadDir(true,0)) return fail(L"BPB passed validation, but root directory/FAT chain read failed.");
+ g_fatMountDiagnostic=L"Mounted successfully.";
+ return true;
+}
+void FatRefresh() {
+ if(!g_contentsList) return;
+ SendMessageW(g_contentsList,LB_RESETCONTENT,0,0);
+ std::wstring heading=L"Location: "+g_fat.path;
+ SendMessageW(g_contentsList,LB_ADDSTRING,0,reinterpret_cast<LPARAM>(heading.c_str()));
+ if(!g_fat.root) SendMessageW(g_contentsList,LB_ADDSTRING,0,reinterpret_cast<LPARAM>(L"[..] Parent directory"));
+ for(const auto& it:g_fat.items) {
+  std::wstring line=it.dir?L"[DIR]  ":L"[FILE] ";
+  line+=it.name;
+  if(!it.dir) line+=L"   ("+std::to_wstring(it.size)+L" bytes)";
+  SendMessageW(g_contentsList,LB_ADDSTRING,0,reinterpret_cast<LPARAM>(line.c_str()));
+ }
+}
+void FatDoubleClick(HWND hwnd)
+{
+    LRESULT sel=SendMessageW(g_contentsList,LB_GETCURSEL,0,0);
+    if(sel==LB_ERR) return;
+    wchar_t buf[1024]{};
+    SendMessageW(g_contentsList,LB_GETTEXT,sel,reinterpret_cast<LPARAM>(buf));
+    std::wstring line(buf);
+    if(line.rfind(L"[..]",0)==0) {
+        if(g_fat.parents.empty()) return;
+        auto p=g_fat.parents.back(); g_fat.parents.pop_back();
+        if(FatReadDir(p.first==0,p.first)) { g_fat.path=p.second; FatRefresh(); }
+        return;
+    }
+    if(line.rfind(L"[DIR]  ",0)!=0) return;
+    std::wstring name=line.substr(7);
+    auto it=std::find_if(g_fat.items.begin(),g_fat.items.end(),[&](const FatItem& x){return x.dir&&x.name==name;});
+    if(it==g_fat.items.end()) return;
+    const auto cluster=it->cluster;
+    g_fat.parents.emplace_back(g_fat.root?0:g_fat.current,g_fat.path);
+    if(!FatReadDir(false,cluster)) {
+        g_fat.parents.pop_back();
+        MessageBoxW(hwnd,L"Cannot read directory.",kWindowTitle,MB_OK|MB_ICONWARNING);
+        return;
+    }
+    g_fat.path+=(g_fat.path==L"\\"?L"":L"\\")+name;
+    FatRefresh();
+}
+
+
+std::uint16_t FatGet(std::uint16_t c){BYTE b[2]{};if(!ImageReadAt(FatOffset(g_fat.fatStart)+(std::uint64_t)c*2,b,2))return 0xFFFF;return Le16(b);}
+bool FatSet(std::uint16_t c,std::uint16_t v){BYTE b[2]{(BYTE)v,(BYTE)(v>>8)};for(unsigned f=0;f<g_fat.fats;++f)if(!ImageWriteAt(FatOffset(g_fat.fatStart+f*g_fat.sectorsPerFat)+(std::uint64_t)c*2,b,2))return false;return true;}
+std::uint32_t FatGet32(std::uint32_t c){BYTE b[4]{};if(!ImageReadAt(FatOffset(g_fat.fatStart)+(std::uint64_t)c*4,b,4))return 0xFFFFFFFFu;return ReadLe32(b)&0x0FFFFFFFu;}
+bool FatSet32(std::uint32_t c,std::uint32_t v){
+ for(unsigned f=0;f<g_fat.fats;++f){
+  const std::uint64_t off=FatOffset(g_fat.fatStart+f*g_fat.sectorsPerFat)+(std::uint64_t)c*4;
+  BYTE old[4]{};if(!ImageReadAt(off,old,4))return false;
+  const std::uint32_t value=(ReadLe32(old)&0xF0000000u)|(v&0x0FFFFFFFu);
+  BYTE b[4]{(BYTE)value,(BYTE)(value>>8),(BYTE)(value>>16),(BYTE)(value>>24)};
+  if(!ImageWriteAt(off,b,4))return false;
+ }
+ return true;
+}
+bool FatAlloc32(std::size_t n,std::vector<std::uint32_t>& chain){
+ chain.clear();if(!n)return true;
+ const std::uint32_t clusters=(g_fat.total-g_fat.dataStart)/g_fat.spc;
+ for(std::uint32_t c=2;c<=clusters+1&&chain.size()<n;++c)if(FatGet32(c)==0)chain.push_back(c);
+ if(chain.size()!=n){chain.clear();return false;}
+ for(std::size_t i=0;i<chain.size();++i)
+  if(!FatSet32(chain[i],i+1<chain.size()?chain[i+1]:0x0FFFFFFFu))return false;
+ return true;
+}
+bool FatEnsureCapacity(std::size_t requiredClusters,std::wstring& error){
+ if(!g_fat.mounted||requiredClusters==0)return true;
+ const std::uint32_t fatCapacity=static_cast<std::uint32_t>(g_fat.sectorsPerFat)*256u;
+ const std::uint32_t maxClusters=(std::min)(65524u,fatCapacity>2?fatCapacity-2:0u);
+ const std::uint32_t currentClusters=(g_fat.total-g_fat.dataStart)/g_fat.spc;
+ std::size_t freeClusters=0;
+ for(std::uint32_t c=2;c<=currentClusters+1;++c)if(FatGet(static_cast<std::uint16_t>(c))==0)++freeClusters;
+ if(freeClusters>=requiredClusters)return true;
+ if(currentClusters>=maxClusters){error=L"FAT16 volume has reached its maximum supported cluster count.";return false;}
+ const std::uint64_t missing=requiredClusters-freeClusters;
+ const std::uint64_t targetClusters=(std::min<std::uint64_t>)(maxClusters,
+  static_cast<std::uint64_t>(currentClusters)+missing+128u);
+ if(targetClusters<static_cast<std::uint64_t>(currentClusters)+missing){
+  error=L"FAT16 allocation table cannot describe the requested additional space.";return false;
+ }
+ const std::uint64_t newTotal64=static_cast<std::uint64_t>(g_fat.dataStart)+targetClusters*g_fat.spc;
+ if(newTotal64>0xFFFFFFFFull){error=L"FAT16 volume size exceeds the MBR/BPB limit.";return false;}
+ const std::uint32_t newTotal=static_cast<std::uint32_t>(newTotal64);
+ const std::uint64_t newEnd=static_cast<std::uint64_t>(g_fat.partitionStart)+newTotal;
+ std::uint64_t partitionLimit=0xFFFFFFFFull;
+ for(const auto& p:g_image.partitions){
+  if(p.firstLba>g_fat.partitionStart)partitionLimit=(std::min<std::uint64_t>)(partitionLimit,p.firstLba);
+ }
+ if(newEnd>partitionLimit){error=L"Cannot expand FAT16 partition: another partition occupies the following disk area.";return false;}
+ const std::uint64_t requiredDiskSectors=(std::max)(g_image.sectorCount,newEnd);
+ if(newEnd>g_image.sectorCount && newEnd>partitionLimit){error=L"Not enough contiguous disk space after the FAT16 partition.";return false;}
+ if(requiredDiskSectors>g_image.sectorCount){
+  const std::uint64_t newFileSize=g_image.dataOffset+requiredDiskSectors*kSectorSize;
+  LARGE_INTEGER end{};end.QuadPart=static_cast<LONGLONG>(newFileSize);
+  if(!SetFilePointerEx(g_image.file,end,nullptr,FILE_BEGIN)||!SetEndOfFile(g_image.file)){
+   error=L"Windows could not extend the disk image file.";return false;
+  }
+  g_image.fileSize=newFileSize;
+  g_image.sectorCount=requiredDiskSectors;
+  g_dirty=true;
+ }
+ BYTE partSize[4]{static_cast<BYTE>(newTotal),static_cast<BYTE>(newTotal>>8),static_cast<BYTE>(newTotal>>16),static_cast<BYTE>(newTotal>>24)};
+ if(!ImageWriteAt(g_fat.partitionEntryOffset+12,partSize,4)){error=L"Cannot update the MBR partition size.";return false;}
+ BYTE bpbTotal[4]{static_cast<BYTE>(newTotal),static_cast<BYTE>(newTotal>>8),static_cast<BYTE>(newTotal>>16),static_cast<BYTE>(newTotal>>24)};
+ BYTE old16[2]{};
+ if(!ImageReadAt(g_fat.bpbOffset+19,old16,2)){error=L"Cannot read FAT16 BPB size fields.";return false;}
+ if(Le16(old16)!=0){
+  if(newTotal>0xFFFFu){BYTE zero[2]{};if(!ImageWriteAt(g_fat.bpbOffset+19,zero,2)||!ImageWriteAt(g_fat.bpbOffset+32,bpbTotal,4)){error=L"Cannot update FAT16 BPB size.";return false;}}
+  else {BYTE smallBytes[2]{static_cast<BYTE>(newTotal),static_cast<BYTE>(newTotal>>8)};if(!ImageWriteAt(g_fat.bpbOffset+19,smallBytes,2)){error=L"Cannot update FAT16 BPB size.";return false;}}
+ }else if(!ImageWriteAt(g_fat.bpbOffset+32,bpbTotal,4)){error=L"Cannot update FAT16 BPB size.";return false;}
+ g_fat.total=newTotal;g_fat.partitionSectors=newTotal;
+ for(auto& p:g_image.partitions)if(p.index!=0&&p.firstLba==g_fat.partitionStart&&p.sectorCount!=0){p.sectorCount=newTotal;break;}
+ UpdateDiskPanels();
+ return true;
+}
+bool FatAlloc(std::size_t n,std::vector<std::uint16_t>& ch){ch.clear();if(!n)return true;std::uint32_t max=(g_fat.total-g_fat.dataStart)/g_fat.spc+1;for(std::uint32_t c=2;c<=max&&ch.size()<n;++c)if(FatGet((std::uint16_t)c)==0)ch.push_back((std::uint16_t)c);if(ch.size()!=n){ch.clear();return false;}for(std::size_t i=0;i<ch.size();++i)if(!FatSet(ch[i],i+1<ch.size()?ch[i+1]:0xFFFF))return false;return true;}
+bool FatShort(const std::wstring& name,BYTE out[11]){std::fill(out,out+11,' ');auto d=name.find_last_of(L'.');auto b=name.substr(0,d),e=d==std::wstring::npos?L"":name.substr(d+1);if(b.empty()||b.size()>8||e.size()>3)return false;auto ok=[](wchar_t c){return c>=33&&c<=126&&c!=L'"'&&c!=L'*'&&c!=L'+'&&c!=L','&&c!=L'/'&&c!=L':'&&c!=L';'&&c!=L'<'&&c!=L'='&&c!=L'>'&&c!=L'?'&&c!=L'['&&c!=L'\\'&&c!=L']'&&c!=L'|';};for(size_t i=0;i<b.size();++i){if(!ok(b[i]))return false;out[i]=(BYTE)towupper(b[i]);}for(size_t i=0;i<e.size();++i){if(!ok(e[i]))return false;out[8+i]=(BYTE)towupper(e[i]);}return true;}
+bool FatAddEntry(const BYTE ent[32]){
+ std::vector<std::uint64_t> slots;
+ if(g_fat.root&&!g_fat.fat32){
+  for(std::uint32_t i=0;i<g_fat.rootSectors*16;++i)slots.push_back(FatOffset(g_fat.rootStart)+(std::uint64_t)i*32);
+ }else{
+  const std::uint32_t first=g_fat.root?g_fat.rootCluster:g_fat.current;
+  std::vector<std::uint32_t> ch;if(!FatChain(first,ch))return false;
+  for(auto c:ch){
+   const auto sec=g_fat.dataStart+(c-2)*g_fat.spc;
+   for(unsigned i=0;i<g_fat.spc*16;++i)slots.push_back(FatOffset(sec)+(std::uint64_t)i*32);
+  }
+ }
+ BYTE old[32];
+ for(auto off:slots){
+  if(!ImageReadAt(off,old,32))return false;
+  if(old[0]==0||old[0]==0xE5)return ImageWriteAt(off,ent,32);
+ }
+ return false;
+}
 bool FatImportFile(const std::wstring& path,std::wstring& error){
  HANDLE f=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
  if(f==INVALID_HANDLE_VALUE){error=L"Cannot open: "+path;return false;}
  LARGE_INTEGER z{};
  if(!GetFileSizeEx(f,&z)||z.QuadPart<0||z.QuadPart>0xFFFFFFFFll){CloseHandle(f);error=L"File exceeds the FAT 32-bit file-size limit.";return false;}
- const std::wstring name=FileNameOnly(path);if(name.empty()||name.size()>255){CloseHandle(f);error=L"VFAT filename must contain 1..255 UTF-16 characters.";return false;}
- for(const auto& it:g_fat.items)if(_wcsicmp(it.name.c_str(),name.c_str())==0){CloseHandle(f);error=L"Name already exists: "+name;return false;}
- BYTE shortName[11];if(!FatMakeShortAlias(name,shortName)){CloseHandle(f);error=L"Cannot generate a unique FAT short-name alias.";return false;}
+ const std::wstring name=FileNameOnly(path);BYTE sn[11];
+ if(!FatShort(name,sn)){CloseHandle(f);error=L"Import currently requires an 8.3 filename: "+name;return false;}
+ for(const auto& it:g_fat.items){
+  BYTE n[11];if(FatShort(it.name,n)&&!memcmp(n,sn,11)){CloseHandle(f);error=L"Name already exists: "+name;return false;}
+ }
  std::vector<BYTE> data;
  try{data.resize(static_cast<std::size_t>(z.QuadPart));}
  catch(...){CloseHandle(f);error=L"Not enough memory to stage this file for import.";return false;}
@@ -117,13 +553,14 @@ bool FatImportFile(const std::wstring& path,std::wstring& error){
  const std::size_t cb=static_cast<std::size_t>(g_fat.spc)*512;
  const std::size_t need=data.empty()?0:(data.size()+cb-1)/cb;
  std::vector<std::uint32_t> chain;
+ const auto overlayBefore=g_overlay;const bool dirtyBefore=g_dirty;
+ auto rollback=[&](){g_overlay=overlayBefore;g_dirty=dirtyBefore;};
  if(g_fat.fat32){
-  if(!FatAlloc32(need,chain)){error=L"Not enough free FAT32 clusters.";return false;}
+  if(!FatAlloc32(need,chain)){rollback();error=L"Not enough free clusters in the FAT32 volume.";return false;}
  }else{
-  std::wstring capacityError;
-  if(!FatEnsureCapacity(need,capacityError)){error=capacityError;return false;}
+  if(!FatEnsureCapacity(need,error))return false;
   std::vector<std::uint16_t> chain16;
-  if(!FatAlloc(need,chain16)){error=L"Not enough free FAT16 clusters.";return false;}
+  if(!FatAlloc(need,chain16)){rollback();error=L"Not enough free FAT16 space after expanding the image.";return false;}
   chain.assign(chain16.begin(),chain16.end());
  }
  std::vector<BYTE> block(cb);pos=0;
@@ -132,66 +569,17 @@ bool FatImportFile(const std::wstring& path,std::wstring& error){
   const std::size_t n=(std::min)(cb,data.size()-pos);
   if(n)memcpy(block.data(),data.data()+pos,n);
   const std::uint32_t sec=g_fat.dataStart+(cluster-2)*g_fat.spc;
-  if(!ImageWriteAt(FatOffset(sec),block.data(),static_cast<DWORD>(cb))){error=L"Data write failed.";return false;}
+  if(!ImageWriteAt(FatOffset(sec),block.data(),static_cast<DWORD>(cb))){rollback();error=L"Data write failed; staged FAT changes were rolled back.";return false;}
   pos+=n;
  }
- BYTE entry[32]{};memcpy(entry,shortName,11);entry[11]=0x20;
+ BYTE entry[32]{};memcpy(entry,sn,11);entry[11]=0x20;
  const std::uint32_t first=chain.empty()?0:chain.front();
  entry[26]=static_cast<BYTE>(first);entry[27]=static_cast<BYTE>(first>>8);
  if(g_fat.fat32){entry[20]=static_cast<BYTE>(first>>16);entry[21]=static_cast<BYTE>(first>>24);}
  const std::uint32_t len=static_cast<std::uint32_t>(data.size());
  entry[28]=static_cast<BYTE>(len);entry[29]=static_cast<BYTE>(len>>8);entry[30]=static_cast<BYTE>(len>>16);entry[31]=static_cast<BYTE>(len>>24);
- const auto entries=FatBuildEntries(name,shortName,entry);
- if(!FatAddEntries(entries,error))return false;
- return FatReadDir(g_fat.root,g_fat.current);
-}
-bool FatCreateDirectory(const std::wstring& name,std::uint32_t& newCluster,std::wstring& error){
- if(name.empty()||name.size()>255){error=L"Directory name must contain 1..255 UTF-16 characters.";return false;}
- for(const auto& it:g_fat.items)if(_wcsicmp(it.name.c_str(),name.c_str())==0){error=L"Name already exists: "+name;return false;}
- BYTE shortName[11];if(!FatMakeShortAlias(name,shortName)){error=L"Cannot generate a unique directory short-name alias.";return false;}
- std::vector<std::uint32_t> allocated;
- if(g_fat.fat32){if(!FatAlloc32(1,allocated)){error=L"No free cluster for new directory.";return false;}}
- else{std::vector<std::uint16_t> c16;if(!FatAlloc(1,c16)){error=L"No free cluster for new directory.";return false;}allocated.push_back(c16[0]);}
- newCluster=allocated[0];
- const std::size_t cb=static_cast<std::size_t>(g_fat.spc)*512;std::vector<BYTE> contents(cb,0);
- auto makeDot=[&](BYTE* e,const char* label,std::uint32_t cluster){
-  memset(e,' ',11);e[0]='.';if(label[1]=='.')e[1]='.';
-  e[11]=0x10;e[26]=static_cast<BYTE>(cluster);e[27]=static_cast<BYTE>(cluster>>8);
-  if(g_fat.fat32){e[20]=static_cast<BYTE>(cluster>>16);e[21]=static_cast<BYTE>(cluster>>24);}
- };
- const std::uint32_t parent=(g_fat.root?(g_fat.fat32?g_fat.rootCluster:0):g_fat.current);
- makeDot(contents.data(),".",newCluster);makeDot(contents.data()+32,"..",parent);
- const auto dataOff=FatOffset(g_fat.dataStart+(newCluster-2)*g_fat.spc);
- if(!ImageWriteAt(dataOff,contents.data(),static_cast<DWORD>(contents.size()))){error=L"Cannot initialize new directory.";return false;}
- BYTE entry[32]{};memcpy(entry,shortName,11);entry[11]=0x10;
- entry[26]=static_cast<BYTE>(newCluster);entry[27]=static_cast<BYTE>(newCluster>>8);
- if(g_fat.fat32){entry[20]=static_cast<BYTE>(newCluster>>16);entry[21]=static_cast<BYTE>(newCluster>>24);}
- const auto entries=FatBuildEntries(name,shortName,entry);
- if(!FatAddEntries(entries,error))return false;
- return FatReadDir(g_fat.root,g_fat.current);
-}
-bool FatImportPath(const std::wstring& path,std::wstring& error){
- const DWORD attr=GetFileAttributesW(path.c_str());
- if(attr==INVALID_FILE_ATTRIBUTES){error=L"Cannot access: "+path;return false;}
- if(!(attr&FILE_ATTRIBUTE_DIRECTORY))return FatImportFile(path,error);
- const std::wstring name=FileNameOnly(path);std::uint32_t cluster=0;
- if(!FatCreateDirectory(name,cluster,error))return false;
- const bool parentRoot=g_fat.root;const std::uint32_t parentCurrent=g_fat.current;const std::wstring parentPath=g_fat.path;
- if(!FatReadDir(false,cluster)){error=L"Cannot open newly created directory: "+name;return false;}
- g_fat.path+=(g_fat.path==L"\\"?L"":L"\\")+name;
- WIN32_FIND_DATAW fd{};const std::wstring pattern=path+L"\\*";
- HANDLE find=FindFirstFileW(pattern.c_str(),&fd);
- if(find==INVALID_HANDLE_VALUE){error=L"Cannot enumerate directory: "+path;FatReadDir(parentRoot,parentCurrent);g_fat.path=parentPath;return false;}
- bool ok=true;
- do{
-  if(wcscmp(fd.cFileName,L".")==0||wcscmp(fd.cFileName,L"..")==0)continue;
-  const std::wstring child=path+L"\\"+fd.cFileName;
-  if(!FatImportPath(child,error)){ok=false;break;}
- }while(FindNextFileW(find,&fd));
- FindClose(find);
- if(!FatReadDir(parentRoot,parentCurrent)){error=L"Cannot return to parent directory after importing: "+path;return false;}
- g_fat.path=parentPath;
- return ok;
+ if(!FatAddEntry(entry)){rollback();error=L"Current directory has no free entry; FAT changes were rolled back.";return false;}
+ return true;
 }
 bool FatReadFile(const FatItem& it,std::vector<BYTE>& data){data.clear();if(!it.size)return true;std::vector<std::uint32_t> ch;if(!FatChain(it.cluster,ch))return false;size_t cb=(size_t)g_fat.spc*512;if(ch.size()*cb<it.size)return false;data.resize(it.size);size_t pos=0;for(auto c:ch){if(pos>=data.size())break;size_t n=(std::min)(cb,data.size()-pos);auto sec=g_fat.dataStart+(c-2)*g_fat.spc;if(!ImageReadAt(FatOffset(sec),data.data()+pos,(DWORD)n))return false;pos+=n;}return pos==data.size();}
 bool FatExportToTemp(const FatItem& it,std::wstring& path,std::wstring& error){std::vector<BYTE>d;if(!FatReadFile(it,d)){error=L"Cannot read FAT16/FAT32 file.";return false;}wchar_t t[MAX_PATH]{};if(!GetTempPathW(MAX_PATH,t)){error=L"Cannot locate temp folder.";return false;}std::wstring dir=std::wstring(t)+L"Project139-DnD";CreateDirectoryW(dir.c_str(),nullptr);path=dir+L"\\"+it.name;HANDLE f=CreateFileW(path.c_str(),GENERIC_WRITE,FILE_SHARE_READ,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_TEMPORARY,nullptr);if(f==INVALID_HANDLE_VALUE){error=L"Cannot create temporary file.";return false;}size_t p=0;while(p<d.size()){DWORD n=0,a=(DWORD)(std::min)(d.size()-p,(size_t)(1<<20));if(!WriteFile(f,d.data()+p,a,&n,nullptr)||!n){CloseHandle(f);error=L"Temporary file write failed.";return false;}p+=n;}CloseHandle(f);return true;}
