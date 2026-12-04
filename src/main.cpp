@@ -1,3 +1,6 @@
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
 #include <windows.h>
 #include <commdlg.h>
 #include <commctrl.h>
@@ -11,6 +14,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <array>
+#include <iterator>
 #include <map>
 #include <algorithm>
 #include <iomanip>
@@ -921,7 +925,7 @@ bool CreateRawFat32Image(const std::wstring& path, std::uint64_t sizeMiB, std::w
     }
 
     HANDLE file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
-        CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) {
         error = L"Cannot create image file. Windows error: " + std::to_wstring(GetLastError());
         return false;
@@ -986,8 +990,17 @@ bool CreateRawFat32Image(const std::wstring& path, std::uint64_t sizeMiB, std::w
         boot[37] = static_cast<BYTE>(fatSectors >> 8);
         boot[38] = static_cast<BYTE>(fatSectors >> 16);
         boot[39] = static_cast<BYTE>(fatSectors >> 24);
-        boot[40] = 0x80;
-        boot[42] = 0x29;
+        boot[28] = static_cast<BYTE>(partitionStart);
+        boot[29] = static_cast<BYTE>(partitionStart >> 8);
+        boot[30] = static_cast<BYTE>(partitionStart >> 16);
+        boot[31] = static_cast<BYTE>(partitionStart >> 24);
+        boot[40] = 0x00; boot[41] = 0x00;
+        boot[42] = 0x00; boot[43] = 0x00;
+        boot[44] = 0x02; boot[45] = boot[46] = boot[47] = 0x00;
+        boot[48] = 0x01; boot[49] = 0x00;
+        boot[50] = 0x06; boot[51] = 0x00;
+        boot[64] = 0x80;
+        boot[66] = 0x29;
         const std::uint32_t volumeId = GetTickCount() ^ imageSectors;
         boot[67] = static_cast<BYTE>(volumeId);
         boot[68] = static_cast<BYTE>(volumeId >> 8);
