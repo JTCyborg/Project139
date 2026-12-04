@@ -281,7 +281,7 @@ void UpdateImageUi()
         SendMessageW(g_contentsList, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(message.c_str()));
     }
 
-    SetPanelText(g_statusBar,L"Ready  |  "+g_image.format+L"  |  "+(g_dirty?L"Modified - File > Save":(g_fat.fat32?L"FAT32 read-only - drag files out":L"Drag files in/out")));
+    SetPanelText(g_statusBar,L"Ready  |  "+g_image.format+L"  |  "+(g_dirty?L"Modified - File > Save":L"FAT16/FAT32 - drag files in/out"));
 }
 
 
@@ -439,6 +439,26 @@ void FatDoubleClick(HWND hwnd)
 
 std::uint16_t FatGet(std::uint16_t c){BYTE b[2]{};if(!ImageReadAt(FatOffset(g_fat.fatStart)+(std::uint64_t)c*2,b,2))return 0xFFFF;return Le16(b);}
 bool FatSet(std::uint16_t c,std::uint16_t v){BYTE b[2]{(BYTE)v,(BYTE)(v>>8)};for(unsigned f=0;f<g_fat.fats;++f)if(!ImageWriteAt(FatOffset(g_fat.fatStart+f*g_fat.sectorsPerFat)+(std::uint64_t)c*2,b,2))return false;return true;}
+std::uint32_t FatGet32(std::uint32_t c){BYTE b[4]{};if(!ImageReadAt(FatOffset(g_fat.fatStart)+(std::uint64_t)c*4,b,4))return 0xFFFFFFFFu;return ReadLe32(b)&0x0FFFFFFFu;}
+bool FatSet32(std::uint32_t c,std::uint32_t v){
+ for(unsigned f=0;f<g_fat.fats;++f){
+  const std::uint64_t off=FatOffset(g_fat.fatStart+f*g_fat.sectorsPerFat)+(std::uint64_t)c*4;
+  BYTE old[4]{};if(!ImageReadAt(off,old,4))return false;
+  const std::uint32_t value=(ReadLe32(old)&0xF0000000u)|(v&0x0FFFFFFFu);
+  BYTE b[4]{(BYTE)value,(BYTE)(value>>8),(BYTE)(value>>16),(BYTE)(value>>24)};
+  if(!ImageWriteAt(off,b,4))return false;
+ }
+ return true;
+}
+bool FatAlloc32(std::size_t n,std::vector<std::uint32_t>& chain){
+ chain.clear();if(!n)return true;
+ const std::uint32_t clusters=(g_fat.total-g_fat.dataStart)/g_fat.spc;
+ for(std::uint32_t c=2;c<=clusters+1&&chain.size()<n;++c)if(FatGet32(c)==0)chain.push_back(c);
+ if(chain.size()!=n){chain.clear();return false;}
+ for(std::size_t i=0;i<chain.size();++i)
+  if(!FatSet32(chain[i],i+1<chain.size()?chain[i+1]:0x0FFFFFFFu))return false;
+ return true;
+}
 bool FatEnsureCapacity(std::size_t requiredClusters,std::wstring& error){
  if(!g_fat.mounted||requiredClusters==0)return true;
  const std::uint32_t fatCapacity=static_cast<std::uint32_t>(g_fat.sectorsPerFat)*256u;
@@ -491,22 +511,80 @@ bool FatEnsureCapacity(std::size_t requiredClusters,std::wstring& error){
 }
 bool FatAlloc(std::size_t n,std::vector<std::uint16_t>& ch){ch.clear();if(!n)return true;std::uint32_t max=(g_fat.total-g_fat.dataStart)/g_fat.spc+1;for(std::uint32_t c=2;c<=max&&ch.size()<n;++c)if(FatGet((std::uint16_t)c)==0)ch.push_back((std::uint16_t)c);if(ch.size()!=n){ch.clear();return false;}for(std::size_t i=0;i<ch.size();++i)if(!FatSet(ch[i],i+1<ch.size()?ch[i+1]:0xFFFF))return false;return true;}
 bool FatShort(const std::wstring& name,BYTE out[11]){std::fill(out,out+11,' ');auto d=name.find_last_of(L'.');auto b=name.substr(0,d),e=d==std::wstring::npos?L"":name.substr(d+1);if(b.empty()||b.size()>8||e.size()>3)return false;auto ok=[](wchar_t c){return c>=33&&c<=126&&c!=L'"'&&c!=L'*'&&c!=L'+'&&c!=L','&&c!=L'/'&&c!=L':'&&c!=L';'&&c!=L'<'&&c!=L'='&&c!=L'>'&&c!=L'?'&&c!=L'['&&c!=L'\\'&&c!=L']'&&c!=L'|';};for(size_t i=0;i<b.size();++i){if(!ok(b[i]))return false;out[i]=(BYTE)towupper(b[i]);}for(size_t i=0;i<e.size();++i){if(!ok(e[i]))return false;out[8+i]=(BYTE)towupper(e[i]);}return true;}
-bool FatAddEntry(const BYTE ent[32]){std::vector<std::uint64_t> slots;if(g_fat.root){for(std::uint32_t i=0;i<g_fat.rootSectors*16;++i)slots.push_back(FatOffset(g_fat.rootStart)+(std::uint64_t)i*32);}else{std::vector<std::uint32_t> ch;if(!FatChain(g_fat.current,ch))return false;for(auto c:ch){auto sec=g_fat.dataStart+(c-2)*g_fat.spc;for(unsigned i=0;i<g_fat.spc*16;++i)slots.push_back(FatOffset(sec)+(std::uint64_t)i*32);}}BYTE old[32];for(auto off:slots){if(!ImageReadAt(off,old,32))return false;if(old[0]==0||old[0]==0xE5)return ImageWriteAt(off,ent,32);}return false;}
+bool FatAddEntry(const BYTE ent[32]){
+ std::vector<std::uint64_t> slots;
+ if(g_fat.root&&!g_fat.fat32){
+  for(std::uint32_t i=0;i<g_fat.rootSectors*16;++i)slots.push_back(FatOffset(g_fat.rootStart)+(std::uint64_t)i*32);
+ }else{
+  const std::uint32_t first=g_fat.root?g_fat.rootCluster:g_fat.current;
+  std::vector<std::uint32_t> ch;if(!FatChain(first,ch))return false;
+  for(auto c:ch){
+   const auto sec=g_fat.dataStart+(c-2)*g_fat.spc;
+   for(unsigned i=0;i<g_fat.spc*16;++i)slots.push_back(FatOffset(sec)+(std::uint64_t)i*32);
+  }
+ }
+ BYTE old[32];
+ for(auto off:slots){
+  if(!ImageReadAt(off,old,32))return false;
+  if(old[0]==0||old[0]==0xE5)return ImageWriteAt(off,ent,32);
+ }
+ return false;
+}
 bool FatImportFile(const std::wstring& path,std::wstring& error){
- HANDLE f=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);if(f==INVALID_HANDLE_VALUE){error=L"Cannot open: "+path;return false;}
- LARGE_INTEGER z{};if(!GetFileSizeEx(f,&z)||z.QuadPart<0||z.QuadPart>0xFFFFFFFFll){CloseHandle(f);error=L"File exceeds FAT16 size limit.";return false;}
- std::wstring name=FileNameOnly(path);BYTE sn[11];if(!FatShort(name,sn)){CloseHandle(f);error=L"Import currently requires an 8.3 filename: "+name;return false;}
- for(auto&it:g_fat.items){BYTE n[11];if(FatShort(it.name,n)&&!memcmp(n,sn,11)){CloseHandle(f);error=L"Name already exists: "+name;return false;}}
- std::vector<BYTE> data((size_t)z.QuadPart);size_t pos=0;while(pos<data.size()){DWORD got=0,ask=(DWORD)(std::min)(data.size()-pos,(size_t)(1<<20));if(!ReadFile(f,data.data()+pos,ask,&got,nullptr)||!got){CloseHandle(f);error=L"Read error: "+name;return false;}pos+=got;}CloseHandle(f);
- size_t cb=(size_t)g_fat.spc*512,need=(data.size()+cb-1)/cb;std::vector<std::uint16_t> chain;if(g_fat.fat32){error=L"FAT32 import is not enabled yet; this stage is read-only.";return false;}if(!FatEnsureCapacity(need,error))return false;if(!FatAlloc(need,chain)){error=L"Not enough free FAT16 space after expanding the image.";return false;}
- std::vector<BYTE> block(cb);pos=0;for(auto c:chain){std::fill(block.begin(),block.end(),0);size_t n=(std::min)(cb,data.size()-pos);if(n)memcpy(block.data(),data.data()+pos,n);auto sec=g_fat.dataStart+(c-2)*g_fat.spc;if(!ImageWriteAt(FatOffset(sec),block.data(),(DWORD)cb)){error=L"Data write failed.";return false;}pos+=n;}
- BYTE e[32]{};memcpy(e,sn,11);e[11]=0x20;std::uint16_t first=chain.empty()?0:chain[0];e[26]=(BYTE)first;e[27]=(BYTE)(first>>8);std::uint32_t len=(std::uint32_t)data.size();e[28]=(BYTE)len;e[29]=(BYTE)(len>>8);e[30]=(BYTE)(len>>16);e[31]=(BYTE)(len>>24);
- if(!FatAddEntry(e)){error=L"Current directory has no free entry.";return false;}return true;
+ HANDLE f=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+ if(f==INVALID_HANDLE_VALUE){error=L"Cannot open: "+path;return false;}
+ LARGE_INTEGER z{};
+ if(!GetFileSizeEx(f,&z)||z.QuadPart<0||z.QuadPart>0xFFFFFFFFll){CloseHandle(f);error=L"File exceeds the FAT 32-bit file-size limit.";return false;}
+ const std::wstring name=FileNameOnly(path);BYTE sn[11];
+ if(!FatShort(name,sn)){CloseHandle(f);error=L"Import currently requires an 8.3 filename: "+name;return false;}
+ for(const auto& it:g_fat.items){
+  BYTE n[11];if(FatShort(it.name,n)&&!memcmp(n,sn,11)){CloseHandle(f);error=L"Name already exists: "+name;return false;}
+ }
+ std::vector<BYTE> data;
+ try{data.resize(static_cast<std::size_t>(z.QuadPart));}
+ catch(...){CloseHandle(f);error=L"Not enough memory to stage this file for import.";return false;}
+ std::size_t pos=0;
+ while(pos<data.size()){
+  DWORD got=0,ask=static_cast<DWORD>((std::min)(data.size()-pos,static_cast<std::size_t>(1<<20)));
+  if(!ReadFile(f,data.data()+pos,ask,&got,nullptr)||!got){CloseHandle(f);error=L"Read error: "+name;return false;}
+  pos+=got;
+ }
+ CloseHandle(f);
+ const std::size_t cb=static_cast<std::size_t>(g_fat.spc)*512;
+ const std::size_t need=data.empty()?0:(data.size()+cb-1)/cb;
+ std::vector<std::uint32_t> chain;
+ const auto overlayBefore=g_overlay;const bool dirtyBefore=g_dirty;
+ auto rollback=[&](){g_overlay=overlayBefore;g_dirty=dirtyBefore;};
+ if(g_fat.fat32){
+  if(!FatAlloc32(need,chain)){rollback();error=L"Not enough free clusters in the FAT32 volume.";return false;}
+ }else{
+  if(!FatEnsureCapacity(need,error))return false;
+  std::vector<std::uint16_t> chain16;
+  if(!FatAlloc(need,chain16)){rollback();error=L"Not enough free FAT16 space after expanding the image.";return false;}
+  chain.assign(chain16.begin(),chain16.end());
+ }
+ std::vector<BYTE> block(cb);pos=0;
+ for(auto cluster:chain){
+  std::fill(block.begin(),block.end(),0);
+  const std::size_t n=(std::min)(cb,data.size()-pos);
+  if(n)memcpy(block.data(),data.data()+pos,n);
+  const std::uint32_t sec=g_fat.dataStart+(cluster-2)*g_fat.spc;
+  if(!ImageWriteAt(FatOffset(sec),block.data(),static_cast<DWORD>(cb))){rollback();error=L"Data write failed; staged FAT changes were rolled back.";return false;}
+  pos+=n;
+ }
+ BYTE entry[32]{};memcpy(entry,sn,11);entry[11]=0x20;
+ const std::uint32_t first=chain.empty()?0:chain.front();
+ entry[26]=static_cast<BYTE>(first);entry[27]=static_cast<BYTE>(first>>8);
+ if(g_fat.fat32){entry[20]=static_cast<BYTE>(first>>16);entry[21]=static_cast<BYTE>(first>>24);}
+ const std::uint32_t len=static_cast<std::uint32_t>(data.size());
+ entry[28]=static_cast<BYTE>(len);entry[29]=static_cast<BYTE>(len>>8);entry[30]=static_cast<BYTE>(len>>16);entry[31]=static_cast<BYTE>(len>>24);
+ if(!FatAddEntry(entry)){rollback();error=L"Current directory has no free entry; FAT changes were rolled back.";return false;}
+ return true;
 }
 bool FatReadFile(const FatItem& it,std::vector<BYTE>& data){data.clear();if(!it.size)return true;std::vector<std::uint32_t> ch;if(!FatChain(it.cluster,ch))return false;size_t cb=(size_t)g_fat.spc*512;if(ch.size()*cb<it.size)return false;data.resize(it.size);size_t pos=0;for(auto c:ch){if(pos>=data.size())break;size_t n=(std::min)(cb,data.size()-pos);auto sec=g_fat.dataStart+(c-2)*g_fat.spc;if(!ImageReadAt(FatOffset(sec),data.data()+pos,(DWORD)n))return false;pos+=n;}return pos==data.size();}
 bool FatExportToTemp(const FatItem& it,std::wstring& path,std::wstring& error){std::vector<BYTE>d;if(!FatReadFile(it,d)){error=L"Cannot read FAT16/FAT32 file.";return false;}wchar_t t[MAX_PATH]{};if(!GetTempPathW(MAX_PATH,t)){error=L"Cannot locate temp folder.";return false;}std::wstring dir=std::wstring(t)+L"Project139-DnD";CreateDirectoryW(dir.c_str(),nullptr);path=dir+L"\\"+it.name;HANDLE f=CreateFileW(path.c_str(),GENERIC_WRITE,FILE_SHARE_READ,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_TEMPORARY,nullptr);if(f==INVALID_HANDLE_VALUE){error=L"Cannot create temporary file.";return false;}size_t p=0;while(p<d.size()){DWORD n=0,a=(DWORD)(std::min)(d.size()-p,(size_t)(1<<20));if(!WriteFile(f,d.data()+p,a,&n,nullptr)||!n){CloseHandle(f);error=L"Temporary file write failed.";return false;}p+=n;}CloseHandle(f);return true;}
 class DragSrc:public IDropSource{LONG refs=1;public:HRESULT STDMETHODCALLTYPE QueryInterface(REFIID i,void**p)override{if(!p)return E_POINTER;*p=nullptr;if(i==IID_IUnknown||i==IID_IDropSource){*p=this;AddRef();return S_OK;}return E_NOINTERFACE;}ULONG STDMETHODCALLTYPE AddRef()override{return InterlockedIncrement(&refs);}ULONG STDMETHODCALLTYPE Release()override{ULONG n=InterlockedDecrement(&refs);if(!n)delete this;return n;}HRESULT STDMETHODCALLTYPE QueryContinueDrag(BOOL esc,DWORD k)override{if(esc)return DRAGDROP_S_CANCEL;return(k&MK_LBUTTON)?S_OK:DRAGDROP_S_DROP;}HRESULT STDMETHODCALLTYPE GiveFeedback(DWORD)override{return DRAGDROP_S_USEDEFAULTCURSORS;}};
-class DropTarget:public IDropTarget{LONG refs=1;HWND owner;public:DropTarget(HWND h):owner(h){}HRESULT STDMETHODCALLTYPE QueryInterface(REFIID i,void**p)override{if(!p)return E_POINTER;*p=nullptr;if(i==IID_IUnknown||i==IID_IDropTarget){*p=this;AddRef();return S_OK;}return E_NOINTERFACE;}ULONG STDMETHODCALLTYPE AddRef()override{return InterlockedIncrement(&refs);}ULONG STDMETHODCALLTYPE Release()override{ULONG n=InterlockedDecrement(&refs);if(!n)delete this;return n;}HRESULT STDMETHODCALLTYPE DragEnter(IDataObject*d,DWORD,POINTL,DWORD*e)override{FORMATETC f{CF_HDROP,nullptr,DVASPECT_CONTENT,-1,TYMED_HGLOBAL};*e=(g_fat.mounted&&!g_fat.fat32&&d&&SUCCEEDED(d->QueryGetData(&f)))?DROPEFFECT_COPY:DROPEFFECT_NONE;return S_OK;}HRESULT STDMETHODCALLTYPE DragOver(DWORD,POINTL,DWORD*e)override{*e=(g_fat.mounted&&!g_fat.fat32)?DROPEFFECT_COPY:DROPEFFECT_NONE;return S_OK;}HRESULT STDMETHODCALLTYPE DragLeave()override{return S_OK;}HRESULT STDMETHODCALLTYPE Drop(IDataObject*d,DWORD,POINTL,DWORD*e)override{*e=DROPEFFECT_NONE;FORMATETC f{CF_HDROP,nullptr,DVASPECT_CONTENT,-1,TYMED_HGLOBAL};STGMEDIUM m{};if(!d||FAILED(d->GetData(&f,&m)))return E_FAIL;HDROP h=(HDROP)m.hGlobal;UINT count=DragQueryFileW(h,0xFFFFFFFF,nullptr,0),ok=0;std::wstring errors;for(UINT i=0;i<count;++i){UINT n=DragQueryFileW(h,i,nullptr,0);std::wstring p(n+1,L'\0');DragQueryFileW(h,i,p.data(),n+1);p.resize(n);DWORD a=GetFileAttributesW(p.c_str());if(a==INVALID_FILE_ATTRIBUTES||(a&FILE_ATTRIBUTE_DIRECTORY)){errors+=L"Folders are not supported: "+p+L"\r\n";continue;}std::wstring err;if(FatImportFile(p,err))++ok;else errors+=err+L"\r\n";}ReleaseStgMedium(&m);FatReadDir(g_fat.root,g_fat.current);FatRefresh();SetPanelText(g_statusBar,L"Imported "+std::to_wstring(ok)+L" file(s)"+(g_dirty?L" - unsaved":L""));if(!errors.empty())MessageBoxW(owner,errors.c_str(),kWindowTitle,MB_OK|MB_ICONWARNING);if(ok)*e=DROPEFFECT_COPY;return S_OK;}};
+class DropTarget:public IDropTarget{LONG refs=1;HWND owner;public:DropTarget(HWND h):owner(h){}HRESULT STDMETHODCALLTYPE QueryInterface(REFIID i,void**p)override{if(!p)return E_POINTER;*p=nullptr;if(i==IID_IUnknown||i==IID_IDropTarget){*p=this;AddRef();return S_OK;}return E_NOINTERFACE;}ULONG STDMETHODCALLTYPE AddRef()override{return InterlockedIncrement(&refs);}ULONG STDMETHODCALLTYPE Release()override{ULONG n=InterlockedDecrement(&refs);if(!n)delete this;return n;}HRESULT STDMETHODCALLTYPE DragEnter(IDataObject*d,DWORD,POINTL,DWORD*e)override{FORMATETC f{CF_HDROP,nullptr,DVASPECT_CONTENT,-1,TYMED_HGLOBAL};*e=(g_fat.mounted&&d&&SUCCEEDED(d->QueryGetData(&f)))?DROPEFFECT_COPY:DROPEFFECT_NONE;return S_OK;}HRESULT STDMETHODCALLTYPE DragOver(DWORD,POINTL,DWORD*e)override{*e=g_fat.mounted?DROPEFFECT_COPY:DROPEFFECT_NONE;return S_OK;}HRESULT STDMETHODCALLTYPE DragLeave()override{return S_OK;}HRESULT STDMETHODCALLTYPE Drop(IDataObject*d,DWORD,POINTL,DWORD*e)override{*e=DROPEFFECT_NONE;FORMATETC f{CF_HDROP,nullptr,DVASPECT_CONTENT,-1,TYMED_HGLOBAL};STGMEDIUM m{};if(!d||FAILED(d->GetData(&f,&m)))return E_FAIL;HDROP h=(HDROP)m.hGlobal;UINT count=DragQueryFileW(h,0xFFFFFFFF,nullptr,0),ok=0;std::wstring errors;for(UINT i=0;i<count;++i){UINT n=DragQueryFileW(h,i,nullptr,0);std::wstring p(n+1,L'\0');DragQueryFileW(h,i,p.data(),n+1);p.resize(n);DWORD a=GetFileAttributesW(p.c_str());if(a==INVALID_FILE_ATTRIBUTES||(a&FILE_ATTRIBUTE_DIRECTORY)){errors+=L"Folders are not supported: "+p+L"\r\n";continue;}std::wstring err;if(FatImportFile(p,err))++ok;else errors+=err+L"\r\n";}ReleaseStgMedium(&m);FatReadDir(g_fat.root,g_fat.current);FatRefresh();SetPanelText(g_statusBar,L"Imported "+std::to_wstring(ok)+L" file(s)"+(g_dirty?L" - unsaved":L""));if(!errors.empty())MessageBoxW(owner,errors.c_str(),kWindowTitle,MB_OK|MB_ICONWARNING);if(ok)*e=DROPEFFECT_COPY;return S_OK;}};
 DropTarget* g_target=nullptr;
 LRESULT CALLBACK ListSubclass(HWND h,UINT m,WPARAM w,LPARAM l,UINT_PTR,DWORD_PTR){if(m==WM_LBUTTONDOWN){g_dragStart={GET_X_LPARAM(l),GET_Y_LPARAM(l)};LRESULT q=SendMessageW(h,LB_ITEMFROMPOINT,0,l);g_dragIndex=HIWORD(q)?LB_ERR:LOWORD(q);g_dragStarted=false;}if(m==WM_MOUSEMOVE&&(w&MK_LBUTTON)&&!g_dragStarted&&g_dragIndex>=0&&g_fat.mounted){POINT p{GET_X_LPARAM(l),GET_Y_LPARAM(l)};if(abs(p.x-g_dragStart.x)>GetSystemMetrics(SM_CXDRAG)||abs(p.y-g_dragStart.y)>GetSystemMetrics(SM_CYDRAG)){wchar_t line[1024]{};SendMessageW(h,LB_GETTEXT,g_dragIndex,(LPARAM)line);std::wstring t(line);if(t.rfind(L"[FILE] ",0)==0){std::wstring name=t.substr(7);auto q=name.find(L"   (");if(q!=std::wstring::npos)name.resize(q);auto it=std::find_if(g_fat.items.begin(),g_fat.items.end(),[&](const FatItem&x){return!x.dir&&x.name==name;});if(it!=g_fat.items.end()){std::wstring temp,err;if(FatExportToTemp(*it,temp,err)){PIDLIST_ABSOLUTE pidl=nullptr;if(SUCCEEDED(SHParseDisplayName(temp.c_str(),nullptr,&pidl,0,nullptr))){PCUITEMID_CHILD arr[1]{(PCUITEMID_CHILD)pidl};IDataObject*data=nullptr;if(SUCCEEDED(SHCreateDataObject(nullptr,1,arr,nullptr,IID_IDataObject,(void**)&data))){DragSrc*src=new DragSrc;DWORD effect=0;DoDragDrop(data,src,DROPEFFECT_COPY,&effect);src->Release();data->Release();}CoTaskMemFree(pidl);}}else MessageBoxW(GetParent(h),err.c_str(),kWindowTitle,MB_OK|MB_ICONERROR);}}g_dragStarted=true;}}if(m==WM_LBUTTONUP){g_dragIndex=LB_ERR;g_dragStarted=false;}return DefSubclassProc(h,m,w,l);}
 
@@ -775,8 +853,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         case ID_HELP_ABOUT:
             MessageBoxW(hwnd,
                 L"Project139 - HDF / VHD Manager\r\n"
-                L"Stage: RAW / RS-IDE and FAT16/FAT32 read-only browsing\r\n"
-                L"Automatic RS-IDE MBR detection and FAT16/FAT32 directory browsing.",
+                L"Stage: RAW / RS-IDE with FAT16/FAT32 browsing and file import/export\r\n"
+                L"FAT32 writes are staged in memory until File > Save.",
                 kWindowTitle, MB_OK | MB_ICONINFORMATION);
             return 0;
         }
