@@ -1079,15 +1079,21 @@ bool CreateDiskImage(const std::wstring& path,std::uint64_t sizeMiB,CreateFs fs,
         if(headerBytes) {
             BYTE h[0x216]{};memcpy(h,"RS-IDE",6);h[6]=0x1A;h[7]=0x11;h[8]=0;PutLe16(h+9,0x0216);
             BYTE* id=h+0x16;
+            auto ataString=[&](unsigned offset,unsigned length,const char* value){
+                for(unsigned i=0;i<length;i+=2){
+                    const BYTE a=(i<strlen(value))?static_cast<BYTE>(value[i]):static_cast<BYTE>(' ');
+                    const BYTE b=(i+1<strlen(value))?static_cast<BYTE>(value[i+1]):static_cast<BYTE>(' ');
+                    id[offset+i]=b; id[offset+i+1]=a;
+                }
+            };
             PutLe16(id+0,0x0040);PutLe16(id+2,16383);PutLe16(id+6,16);PutLe16(id+12,63);
-            memcpy(id+20,"P1390000000000000001",20);
-            memcpy(id+46,"1.0     ",8);memcpy(id+54,"PROJECT139 VIRTUAL DISK                 ",40);
+            ataString(20,20,"P1390000000000000001");
+            ataString(46,8,"1.0");
+            ataString(54,40,"PROJECT139 VIRTUAL DISK");
             PutLe16(id+98,0x0200);
             const std::uint32_t sectors=static_cast<std::uint32_t>(dataBytes/512);
             PutLe16(id+120,static_cast<std::uint16_t>(sectors));
             PutLe16(id+122,static_cast<std::uint16_t>(sectors>>16));
-            PutLe16(id+166,0x0400);PutLe16(id+170,0x0400);
-            PutLe16(id+200,0x0100);PutLe16(id+202,0x0000);
             LARGE_INTEGER headerPos{}; headerPos.QuadPart=0;
             DWORD headerWritten=0;
             if(!SetFilePointerEx(file,headerPos,nullptr,FILE_BEGIN)
