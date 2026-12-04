@@ -404,6 +404,7 @@ bool FatMount(const PartitionInfo& p) {
  g_fatMountDiagnostic=L"Mounted successfully.";
  return true;
 }
+size_t FatCountFree32();
 bool FatUpdateFsInfo(std::wstring& error){
  if(!g_fat.fat32)return true;
  BYTE boot[512]{};if(!ImageReadAt(g_fat.bpbOffset,boot,512)){error=L"Cannot read FAT32 BPB for FSInfo update.";return false;}
@@ -411,7 +412,7 @@ bool FatUpdateFsInfo(std::wstring& error){
  if(!fsSector||fsSector>=reserved)return true;
  const uint32_t clusters=(g_fat.total-g_fat.dataStart)/g_fat.spc;
  const uint32_t freeCount=static_cast<uint32_t>(FatCountFree32());
- const uint32_t next=freeCount?2u:0xFFFFFFFFu;
+ const uint32_t next=0xFFFFFFFFu;
  auto update=[&](uint64_t off){
   BYTE fs[512]{};if(!ImageReadAt(off,fs,512))return false;
   if(ReadLe32(fs)!=0x41615252u||ReadLe32(fs+484)!=0x61417272u||ReadLe32(fs+508)!=0xAA550000u)return true;
