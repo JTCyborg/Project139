@@ -892,230 +892,238 @@ void OpenImageDialog(HWND hwnd)
 
 
 
-bool CreateRawFat32Image(const std::wstring& path, std::uint64_t sizeMiB, std::wstring& error)
+enum class CreateFs { Fat16, Fat32 };
+enum class CreateFormat { Hdf, Img, Raw };
+
+struct CreateDialogState {
+    HWND window=nullptr;
+    HWND sizeEdit=nullptr;
+    HWND fsCombo=nullptr;
+    HWND formatCombo=nullptr;
+    bool accepted=false;
+    std::uint64_t sizeMiB=256;
+    CreateFs fs=CreateFs::Fat32;
+    CreateFormat format=CreateFormat::Img;
+};
+
+constexpr wchar_t kCreateDialogClass[] = L"Project139CreateImageDialog";
+constexpr int IDC_CREATE_SIZE=3101, IDC_CREATE_FS=3102, IDC_CREATE_FORMAT=3103;
+constexpr int IDC_CREATE_OK=3104, IDC_CREATE_CANCEL=3105;
+
+LRESULT CALLBACK CreateDialogProc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
 {
-    if (sizeMiB < 64 || sizeMiB > 2048) {
-        error = L"Image size must be between 64 MiB and 2048 MiB.";
-        return false;
+    auto* s=reinterpret_cast<CreateDialogState*>(GetWindowLongPtrW(w,GWLP_USERDATA));
+    if(msg==WM_NCCREATE) {
+        auto* cs=reinterpret_cast<CREATESTRUCTW*>(lp);
+        s=static_cast<CreateDialogState*>(cs->lpCreateParams);
+        SetWindowLongPtrW(w,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(s));
+        s->window=w;
     }
-
-    const std::uint64_t imageBytes = sizeMiB * 1024ull * 1024ull;
-    const std::uint32_t imageSectors = static_cast<std::uint32_t>(imageBytes / 512);
-    constexpr std::uint32_t partitionStart = 2048;
-    const std::uint32_t volumeSectors = imageSectors - partitionStart;
-    constexpr std::uint32_t reservedSectors = 32;
-    constexpr std::uint32_t sectorsPerCluster = 1;
-    constexpr std::uint32_t fatCount = 2;
-
-    std::uint32_t fatSectors = 1;
-    std::uint32_t clusterCount = 0;
-    for (unsigned i = 0; i < 16; ++i) {
-        const std::uint32_t dataSectors = volumeSectors - reservedSectors - fatCount * fatSectors;
-        clusterCount = dataSectors / sectorsPerCluster;
-        const std::uint32_t required = static_cast<std::uint32_t>(
-            (static_cast<std::uint64_t>(clusterCount + 2) * 4 + 511) / 512);
-        if (required == fatSectors) break;
-        fatSectors = required;
+    if(!s) return DefWindowProcW(w,msg,wp,lp);
+    switch(msg) {
+    case WM_CREATE: {
+        const HINSTANCE hi=GetModuleHandleW(nullptr);
+        auto label=[&](const wchar_t* t,int y){CreateWindowExW(0,L"STATIC",t,WS_CHILD|WS_VISIBLE,18,y,125,22,w,nullptr,hi,nullptr);};
+        label(L"Image size (MiB):",22);
+        s->sizeEdit=CreateWindowExW(WS_EX_CLIENTEDGE,L"EDIT",L"256",WS_CHILD|WS_VISIBLE|ES_AUTOHSCROLL|ES_NUMBER,150,19,190,25,w,reinterpret_cast<HMENU>(IDC_CREATE_SIZE),hi,nullptr);
+        label(L"File system:",62);
+        s->fsCombo=CreateWindowExW(0,L"COMBOBOX",nullptr,WS_CHILD|WS_VISIBLE|CBS_DROPDOWNLIST|WS_VSCROLL,150,59,190,120,w,reinterpret_cast<HMENU>(IDC_CREATE_FS),hi,nullptr);
+        SendMessageW(s->fsCombo,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(L"FAT16"));
+        SendMessageW(s->fsCombo,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(L"FAT32"));
+        SendMessageW(s->fsCombo,CB_SETCURSEL,1,0);
+        label(L"Image format:",102);
+        s->formatCombo=CreateWindowExW(0,L"COMBOBOX",nullptr,WS_CHILD|WS_VISIBLE|CBS_DROPDOWNLIST|WS_VSCROLL,150,99,190,120,w,reinterpret_cast<HMENU>(IDC_CREATE_FORMAT),hi,nullptr);
+        SendMessageW(s->formatCombo,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(L"RS-IDE HDF 1.1"));
+        SendMessageW(s->formatCombo,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(L"IMG (RAW sectors)"));
+        SendMessageW(s->formatCombo,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(L"RAW (RAW sectors)"));
+        SendMessageW(s->formatCombo,CB_SETCURSEL,1,0);
+        CreateWindowExW(0,L"BUTTON",L"Create",WS_CHILD|WS_VISIBLE|BS_DEFPUSHBUTTON,150,151,90,29,w,reinterpret_cast<HMENU>(IDC_CREATE_OK),hi,nullptr);
+        CreateWindowExW(0,L"BUTTON",L"Cancel",WS_CHILD|WS_VISIBLE,250,151,90,29,w,reinterpret_cast<HMENU>(IDC_CREATE_CANCEL),hi,nullptr);
+        return 0;
     }
-    const std::uint32_t dataStart = reservedSectors + fatCount * fatSectors;
-    clusterCount = (volumeSectors - dataStart) / sectorsPerCluster;
-    if (clusterCount < 65525 || clusterCount > 0x0FFFFFF5u) {
-        error = L"The selected size cannot be represented as a valid FAT32 volume.";
-        return false;
+    case WM_COMMAND:
+        if(LOWORD(wp)==IDC_CREATE_OK) {
+            wchar_t value[32]{}; GetWindowTextW(s->sizeEdit,value,32);
+            wchar_t* end=nullptr; unsigned long long n=wcstoull(value,&end,10);
+            if(value[0]==0||!end||*end||n<16||n>2048) {
+                MessageBoxW(w,L"Enter a size from 16 to 2048 MiB.",kWindowTitle,MB_OK|MB_ICONWARNING);
+                return 0;
+            }
+            s->sizeMiB=n;
+            s->fs=SendMessageW(s->fsCombo,CB_GETCURSEL,0,0)==0?CreateFs::Fat16:CreateFs::Fat32;
+            const LRESULT f=SendMessageW(s->formatCombo,CB_GETCURSEL,0,0);
+            s->format=f==0?CreateFormat::Hdf:(f==2?CreateFormat::Raw:CreateFormat::Img);
+            s->accepted=true; DestroyWindow(w); return 0;
+        }
+        if(LOWORD(wp)==IDC_CREATE_CANCEL) { DestroyWindow(w); return 0; }
+        break;
+    case WM_CLOSE: DestroyWindow(w); return 0;
     }
+    return DefWindowProcW(w,msg,wp,lp);
+}
 
-    const std::wstring tempPath = path + L".project139.tmp";
-    HANDLE file = CreateFileW(tempPath.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
-        CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
-        error = L"Cannot create image file. Windows error: " + std::to_wstring(GetLastError());
-        return false;
+bool ShowCreateImageOptions(HWND owner, CreateDialogState& state)
+{
+    static bool registered=false;
+    if(!registered) {
+        WNDCLASSEXW wc{}; wc.cbSize=sizeof(wc); wc.hInstance=GetModuleHandleW(nullptr);
+        wc.lpfnWndProc=CreateDialogProc; wc.lpszClassName=kCreateDialogClass;
+        wc.hCursor=LoadCursorW(nullptr,IDC_ARROW); wc.hbrBackground=reinterpret_cast<HBRUSH>(COLOR_BTNFACE+1);
+        if(!RegisterClassExW(&wc)&&GetLastError()!=ERROR_CLASS_ALREADY_EXISTS) return false;
+        registered=true;
     }
+    RECT r{}; GetWindowRect(owner,&r);
+    HWND w=CreateWindowExW(WS_EX_DLGMODALFRAME|WS_EX_CONTROLPARENT,kCreateDialogClass,
+        L"Create disk image",WS_CAPTION|WS_SYSMENU|WS_POPUP,
+        r.left+(r.right-r.left-370)/2,r.top+(r.bottom-r.top-235)/2,370,235,
+        owner,nullptr,GetModuleHandleW(nullptr),&state);
+    if(!w) return false;
+    EnableWindow(owner,FALSE); ShowWindow(w,SW_SHOW); UpdateWindow(w);
+    MSG msg{};
+    while(IsWindow(w)&&GetMessageW(&msg,nullptr,0,0)>0) {
+        if(!IsDialogMessageW(w,&msg)){TranslateMessage(&msg);DispatchMessageW(&msg);}
+    }
+    EnableWindow(owner,TRUE); SetForegroundWindow(owner);
+    return state.accepted;
+}
 
-    bool ok = false;
+static void PutLe16(BYTE* p,std::uint16_t v){p[0]=static_cast<BYTE>(v);p[1]=static_cast<BYTE>(v>>8);}
+static void PutLe32(BYTE* p,std::uint32_t v){p[0]=static_cast<BYTE>(v);p[1]=static_cast<BYTE>(v>>8);p[2]=static_cast<BYTE>(v>>16);p[3]=static_cast<BYTE>(v>>24);}
+
+bool CreateFatImageData(HANDLE file,std::uint64_t imageBytes,std::uint64_t sizeMiB,CreateFs fs,std::wstring& error)
+{
+    const std::uint32_t imageSectors=static_cast<std::uint32_t>(imageBytes/512);
+    constexpr std::uint32_t partitionStart=2048, fatCount=2;
+    const bool fat32=fs==CreateFs::Fat32;
+    const std::uint32_t reserved=fat32?32:1;
+    const std::uint32_t rootEntries=fat32?0:512;
+    const std::uint32_t rootSectors=fat32?0:(rootEntries*32+511)/512;
+    std::uint32_t spc=1, fatSectors=1, clusters=0, dataStart=0, volumeSectors=imageSectors-partitionStart;
+    bool valid=false;
+    for(;spc<=128;spc*=2) {
+        fatSectors=1;
+        for(unsigned pass=0;pass<32;++pass) {
+            const std::uint64_t overhead=static_cast<std::uint64_t>(reserved)+rootSectors+fatCount*fatSectors;
+            if(overhead>=volumeSectors) break;
+            clusters=static_cast<std::uint32_t>((volumeSectors-overhead)/spc);
+            const std::uint32_t need=static_cast<std::uint32_t>((static_cast<std::uint64_t>(clusters+2)*(fat32?4:2)+511)/512);
+            if(need==fatSectors) break;
+            fatSectors=need;
+        }
+        dataStart=reserved+fatCount*fatSectors+rootSectors;
+        clusters=(volumeSectors-dataStart)/spc;
+        if(fat32 ? (clusters>=65525 && clusters<=0x0FFFFFF5u) : (clusters>=4085 && clusters<65525)) {valid=true;break;}
+    }
+    if(!valid){error=fat32?L"Selected size is too small or too large for a valid FAT32 volume.":L"Selected size cannot be represented as FAT16 (valid cluster count is 4085..65524).";return false;}
+    if(static_cast<std::uint64_t>(fatSectors)*512/(fat32?4:2)<static_cast<std::uint64_t>(clusters)+2){error=L"Internal FAT sizing error.";return false;}
+
+    auto writeAt=[&](std::uint64_t off,const BYTE* data,DWORD bytes){
+        LARGE_INTEGER p{};p.QuadPart=static_cast<LONGLONG>(off);
+        if(!SetFilePointerEx(file,p,nullptr,FILE_BEGIN))return false;
+        DWORD n=0;return WriteFile(file,data,bytes,&n,nullptr)&&n==bytes;
+    };
+    BYTE mbr[512]{};
+    mbr[446]=0; mbr[450]=fat32?0x0C:0x0E;
+    std::fill(mbr+447,mbr+450,0xFF); std::fill(mbr+451,mbr+454,0xFF);
+    PutLe32(mbr+454,partitionStart); PutLe32(mbr+458,volumeSectors);
+    PutLe32(mbr+440,GetTickCount()); mbr[510]=0x55;mbr[511]=0xAA;
+    if(!writeAt(0,mbr,512)){error=L"Cannot write MBR.";return false;}
+
+    BYTE boot[512]{};
+    boot[0]=0xEB;boot[1]=fat32?0x58:0x3C;boot[2]=0x90;memcpy(boot+3,"MSWIN4.1",8);
+    PutLe16(boot+11,512);boot[13]=static_cast<BYTE>(spc);PutLe16(boot+14,static_cast<std::uint16_t>(reserved));
+    boot[16]=2;PutLe16(boot+17,static_cast<std::uint16_t>(rootEntries));boot[21]=0xF8;
+    PutLe16(boot+24,63);PutLe16(boot+26,255);PutLe32(boot+28,partitionStart);
+    if(fat32) {
+        PutLe32(boot+32,volumeSectors);PutLe32(boot+36,fatSectors);
+        PutLe16(boot+40,0);PutLe16(boot+42,0);PutLe32(boot+44,2);
+        PutLe16(boot+48,1);PutLe16(boot+50,6);boot[64]=0x80;boot[66]=0x29;
+        const std::uint32_t id=GetTickCount()^imageSectors;PutLe32(boot+67,id);
+        memcpy(boot+71,"NO NAME    ",11);memcpy(boot+82,"FAT32   ",8);
+    } else {
+        if(volumeSectors<=65535)PutLe16(boot+19,static_cast<std::uint16_t>(volumeSectors));else PutLe32(boot+32,volumeSectors);
+        PutLe16(boot+22,static_cast<std::uint16_t>(fatSectors));boot[36]=0x80;boot[38]=0x29;
+        const std::uint32_t id=GetTickCount()^imageSectors;PutLe32(boot+39,id);
+        memcpy(boot+43,"NO NAME    ",11);memcpy(boot+54,"FAT16   ",8);
+    }
+    boot[510]=0x55;boot[511]=0xAA;
+    const std::uint64_t vo=static_cast<std::uint64_t>(partitionStart)*512;
+    if(!writeAt(vo,boot,512)){error=L"Cannot write volume boot sector.";return false;}
+    if(fat32) {
+        if(!writeAt(vo+6ull*512,boot,512)){error=L"Cannot write backup boot sector.";return false;}
+        BYTE fsinfo[512]{};PutLe32(fsinfo,0x41615252);PutLe32(fsinfo+484,0x61417272);
+        PutLe32(fsinfo+488,clusters-1);PutLe32(fsinfo+492,3);PutLe32(fsinfo+508,0xAA550000);
+        if(!writeAt(vo+512,fsinfo,512)||!writeAt(vo+7ull*512,fsinfo,512)){error=L"Cannot write FAT32 FSInfo.";return false;}
+    }
+    BYTE firstFat[512]{};
+    if(fat32){PutLe32(firstFat,0x0FFFFFF8);PutLe32(firstFat+4,0x0FFFFFFF);PutLe32(firstFat+8,0x0FFFFFFF);}
+    else {PutLe16(firstFat,0xFFF8);PutLe16(firstFat+2,0xFFFF);}
+    const std::uint64_t fat1=vo+static_cast<std::uint64_t>(reserved)*512;
+    const std::uint64_t fat2=fat1+static_cast<std::uint64_t>(fatSectors)*512;
+    if(!writeAt(fat1,firstFat,512)||!writeAt(fat2,firstFat,512)){error=L"Cannot initialize FAT copies.";return false;}
+    return true;
+}
+
+bool CreateDiskImage(const std::wstring& path,std::uint64_t sizeMiB,CreateFs fs,CreateFormat format,std::wstring& error)
+{
+    if(sizeMiB<16||sizeMiB>2048){error=L"Image size must be between 16 and 2048 MiB.";return false;}
+    const std::uint64_t dataBytes=sizeMiB*1024ull*1024ull;
+    const std::uint64_t headerBytes=format==CreateFormat::Hdf?0x216ull:0ull;
+    const std::wstring tempPath=path+L".project139.tmp";
+    HANDLE file=CreateFileW(tempPath.c_str(),GENERIC_READ|GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if(file==INVALID_HANDLE_VALUE){error=L"Cannot create image file. Windows error: "+std::to_wstring(GetLastError());return false;}
+    bool ok=false;
     do {
-        LARGE_INTEGER end{};
-        end.QuadPart = static_cast<LONGLONG>(imageBytes);
-        if (!SetFilePointerEx(file, end, nullptr, FILE_BEGIN) || !SetEndOfFile(file)) {
-            error = L"Cannot allocate the requested image size.";
-            break;
+        LARGE_INTEGER end{};end.QuadPart=static_cast<LONGLONG>(headerBytes+dataBytes);
+        if(!SetFilePointerEx(file,end,nullptr,FILE_BEGIN)||!SetEndOfFile(file)){error=L"Cannot allocate requested image size.";break;}
+        if(headerBytes) {
+            BYTE h[0x216]{};memcpy(h,"RS-IDE",6);h[6]=0x1A;h[7]=0x11;h[8]=0;PutLe16(h+9,0x0216);
+            BYTE* id=h+0x16;
+            PutLe16(id+0,0x0040);PutLe16(id+2,16383);PutLe16(id+6,16);PutLe16(id+12,63);
+            memcpy(id+20,"P1390000000000000001",20);
+            memcpy(id+46,"1.0     ",8);memcpy(id+54,"PROJECT139 VIRTUAL DISK                 ",40);
+            PutLe16(id+98,0x0200);
+            const std::uint32_t sectors=static_cast<std::uint32_t>(dataBytes/512);
+            PutLe16(id+120,static_cast<std::uint16_t>(sectors));
+            PutLe16(id+122,static_cast<std::uint16_t>(sectors>>16));
+            PutLe16(id+166,0x0400);PutLe16(id+170,0x0400);
+            PutLe16(id+200,0x0100);PutLe16(id+202,0x0000);
+            if(!WriteFile(file,h,sizeof(h),nullptr,nullptr)){error=L"Cannot write RS-IDE HDF header.";break;}
         }
-
-        auto writeAt = [&](std::uint64_t offset, const BYTE* data, DWORD bytes) {
-            LARGE_INTEGER pos{};
-            pos.QuadPart = static_cast<LONGLONG>(offset);
-            if (!SetFilePointerEx(file, pos, nullptr, FILE_BEGIN)) return false;
-            DWORD written = 0;
-            return WriteFile(file, data, bytes, &written, nullptr) && written == bytes;
-        };
-
-        BYTE mbr[512]{};
-        mbr[446] = 0x00;
-        mbr[447] = 0xFF; mbr[448] = 0xFF; mbr[449] = 0xFF;
-        mbr[450] = 0x0C;
-        mbr[451] = 0xFF; mbr[452] = 0xFF; mbr[453] = 0xFF;
-        mbr[454] = static_cast<BYTE>(partitionStart);
-        mbr[455] = static_cast<BYTE>(partitionStart >> 8);
-        mbr[456] = static_cast<BYTE>(partitionStart >> 16);
-        mbr[457] = static_cast<BYTE>(partitionStart >> 24);
-        mbr[458] = static_cast<BYTE>(volumeSectors);
-        mbr[459] = static_cast<BYTE>(volumeSectors >> 8);
-        mbr[460] = static_cast<BYTE>(volumeSectors >> 16);
-        mbr[461] = static_cast<BYTE>(volumeSectors >> 24);
-        mbr[440] = static_cast<BYTE>(GetTickCount());
-        mbr[441] = static_cast<BYTE>(GetTickCount() >> 8);
-        mbr[442] = static_cast<BYTE>(GetTickCount() >> 16);
-        mbr[443] = static_cast<BYTE>(GetTickCount() >> 24);
-        mbr[510] = 0x55; mbr[511] = 0xAA;
-        if (!writeAt(0, mbr, sizeof(mbr))) {
-            error = L"Cannot write the MBR.";
-            break;
-        }
-
-        BYTE boot[512]{};
-        boot[0] = 0xEB; boot[1] = 0x58; boot[2] = 0x90;
-        memcpy(boot + 3, "MSWIN4.1", 8);
-        boot[11] = 0x00; boot[12] = 0x02;
-        boot[13] = static_cast<BYTE>(sectorsPerCluster);
-        boot[14] = static_cast<BYTE>(reservedSectors);
-        boot[15] = static_cast<BYTE>(reservedSectors >> 8);
-        boot[16] = static_cast<BYTE>(fatCount);
-        boot[21] = 0xF8;
-        boot[24] = 0x3F; boot[25] = 0x00;
-        boot[26] = 0xFF; boot[27] = 0x00;
-        boot[32] = static_cast<BYTE>(volumeSectors);
-        boot[33] = static_cast<BYTE>(volumeSectors >> 8);
-        boot[34] = static_cast<BYTE>(volumeSectors >> 16);
-        boot[35] = static_cast<BYTE>(volumeSectors >> 24);
-        boot[36] = static_cast<BYTE>(fatSectors);
-        boot[37] = static_cast<BYTE>(fatSectors >> 8);
-        boot[38] = static_cast<BYTE>(fatSectors >> 16);
-        boot[39] = static_cast<BYTE>(fatSectors >> 24);
-        boot[28] = static_cast<BYTE>(partitionStart);
-        boot[29] = static_cast<BYTE>(partitionStart >> 8);
-        boot[30] = static_cast<BYTE>(partitionStart >> 16);
-        boot[31] = static_cast<BYTE>(partitionStart >> 24);
-        boot[40] = 0x00; boot[41] = 0x00;
-        boot[42] = 0x00; boot[43] = 0x00;
-        boot[44] = 0x02; boot[45] = boot[46] = boot[47] = 0x00;
-        boot[48] = 0x01; boot[49] = 0x00;
-        boot[50] = 0x06; boot[51] = 0x00;
-        boot[64] = 0x80;
-        boot[66] = 0x29;
-        const std::uint32_t volumeId = GetTickCount() ^ imageSectors;
-        boot[67] = static_cast<BYTE>(volumeId);
-        boot[68] = static_cast<BYTE>(volumeId >> 8);
-        boot[69] = static_cast<BYTE>(volumeId >> 16);
-        boot[70] = static_cast<BYTE>(volumeId >> 24);
-        memcpy(boot + 71, "NO NAME    ", 11);
-        memcpy(boot + 82, "FAT32   ", 8);
-        boot[510] = 0x55; boot[511] = 0xAA;
-        const std::uint64_t volumeOffset = static_cast<std::uint64_t>(partitionStart) * 512;
-        if (!writeAt(volumeOffset, boot, sizeof(boot))
-            || !writeAt(volumeOffset + 6ull * 512, boot, sizeof(boot))) {
-            error = L"Cannot write the primary/backup FAT32 boot sector.";
-            break;
-        }
-
-        BYTE fsInfo[512]{};
-        fsInfo[0] = 0x52; fsInfo[1] = 0x52; fsInfo[2] = 0x61; fsInfo[3] = 0x41;
-        fsInfo[484] = 0x72; fsInfo[485] = 0x72; fsInfo[486] = 0x41; fsInfo[487] = 0x61;
-        const std::uint32_t freeClusters = clusterCount - 1;
-        fsInfo[488] = static_cast<BYTE>(freeClusters);
-        fsInfo[489] = static_cast<BYTE>(freeClusters >> 8);
-        fsInfo[490] = static_cast<BYTE>(freeClusters >> 16);
-        fsInfo[491] = static_cast<BYTE>(freeClusters >> 24);
-        fsInfo[492] = 3; fsInfo[493] = fsInfo[494] = fsInfo[495] = 0;
-        fsInfo[508] = 0x00; fsInfo[509] = 0x00; fsInfo[510] = 0x55; fsInfo[511] = 0xAA;
-        if (!writeAt(volumeOffset + 512, fsInfo, sizeof(fsInfo))
-            || !writeAt(volumeOffset + 7ull * 512, fsInfo, sizeof(fsInfo))) {
-            error = L"Cannot write FAT32 FSInfo sectors.";
-            break;
-        }
-
-        BYTE fatFirst[512]{};
-        fatFirst[0] = 0xF8; fatFirst[1] = 0xFF; fatFirst[2] = 0xFF; fatFirst[3] = 0x0F;
-        fatFirst[4] = 0xFF; fatFirst[5] = 0xFF; fatFirst[6] = 0xFF; fatFirst[7] = 0x0F;
-        fatFirst[8] = 0xFF; fatFirst[9] = 0xFF; fatFirst[10] = 0xFF; fatFirst[11] = 0x0F;
-        const std::uint64_t fat1 = volumeOffset + static_cast<std::uint64_t>(reservedSectors) * 512;
-        const std::uint64_t fat2 = fat1 + static_cast<std::uint64_t>(fatSectors) * 512;
-        if (!writeAt(fat1, fatFirst, sizeof(fatFirst))
-            || !writeAt(fat2, fatFirst, sizeof(fatFirst))) {
-            error = L"Cannot initialize the FAT copies.";
-            break;
-        }
-        ok = FlushFileBuffers(file) != FALSE;
-        if (!ok) error = L"Cannot flush the newly created image to disk.";
-    } while (false);
-
+        if(!CreateFatImageData(file,dataBytes,sizeMiB,fs,error))break;
+        ok=FlushFileBuffers(file)!=FALSE;if(!ok)error=L"Cannot flush completed image.";
+    } while(false);
     CloseHandle(file);
-    if (!ok) {
-        DeleteFileW(tempPath.c_str());
-        return false;
-    }
-    if (!MoveFileExW(tempPath.c_str(), path.c_str(),
-        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        error = L"Cannot move the completed image into place. Windows error: "
-            + std::to_wstring(GetLastError());
-        DeleteFileW(tempPath.c_str());
-        return false;
+    if(!ok){DeleteFileW(tempPath.c_str());return false;}
+    if(!MoveFileExW(tempPath.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)){
+        error=L"Cannot move completed image into place. Windows error: "+std::to_wstring(GetLastError());DeleteFileW(tempPath.c_str());return false;
     }
     return true;
 }
 
 void CreateImageDialog(HWND hwnd)
 {
-    wchar_t fileName[MAX_PATH] = L"NewDisk.img";
-    OPENFILENAMEW save{};
-    save.lStructSize = sizeof(save);
-    save.hwndOwner = hwnd;
-    save.lpstrFilter = L"RAW disk image (*.img;*.raw)\0*.img;*.raw\0All files (*.*)\0*.*\0";
-    save.lpstrFile = fileName;
-    save.nMaxFile = MAX_PATH;
-    save.lpstrDefExt = L"img";
-    save.Flags = OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_HIDEREADONLY;
-    save.lpstrTitle = L"Create RAW FAT32 disk image (not RS-IDE HDF)";
-    if (!GetSaveFileNameW(&save)) return;
-
-    // Use a classic Win32 popup menu here instead of TaskDialogIndirect.
-    // TaskDialogIndirect is exported by newer Common Controls versions only;
-    // importing it can prevent the executable from starting on older Windows
-    // installations with "ordinal 345 not found".
-    HMENU sizeMenu = CreatePopupMenu();
-    if (!sizeMenu) {
-        MessageBoxW(hwnd, L"Cannot create the image-size menu.", kWindowTitle, MB_OK | MB_ICONERROR);
-        return;
-    }
-    AppendMenuW(sizeMenu, MF_STRING, 1, L"64 MiB");
-    AppendMenuW(sizeMenu, MF_STRING, 2, L"128 MiB");
-    AppendMenuW(sizeMenu, MF_STRING, 3, L"256 MiB (recommended)");
-    AppendMenuW(sizeMenu, MF_STRING, 4, L"512 MiB");
-    AppendMenuW(sizeMenu, MF_STRING, 5, L"1024 MiB");
-    AppendMenuW(sizeMenu, MF_STRING, 6, L"2048 MiB");
-
-    POINT menuPoint{};
-    GetCursorPos(&menuPoint);
-    int selected = static_cast<int>(TrackPopupMenu(
-        sizeMenu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
-        menuPoint.x, menuPoint.y, 0, hwnd, nullptr));
-    DestroyMenu(sizeMenu);
-    if (selected < 1 || selected > 6)
-        return;
-
-    static const std::uint64_t capacities[] = { 0, 64, 128, 256, 512, 1024, 2048 };
+    CreateDialogState options;
+    if(!ShowCreateImageOptions(hwnd,options))return;
+    wchar_t fileName[MAX_PATH]=L"NewDisk";
+    const wchar_t* filter=nullptr; const wchar_t* ext=nullptr; const wchar_t* title=nullptr;
+    if(options.format==CreateFormat::Hdf){filter=L"RS-IDE HDF image (*.hdf)\0*.hdf\0All files (*.*)\0*.*\0";ext=L"hdf";title=L"Create RS-IDE HDF image";}
+    else if(options.format==CreateFormat::Raw){filter=L"RAW disk image (*.raw)\0*.raw\0All files (*.*)\0*.*\0";ext=L"raw";title=L"Create RAW disk image";}
+    else {filter=L"IMG disk image (*.img)\0*.img\0All files (*.*)\0*.*\0";ext=L"img";title=L"Create IMG disk image";}
+    OPENFILENAMEW save{};save.lStructSize=sizeof(save);save.hwndOwner=hwnd;save.lpstrFilter=filter;
+    save.lpstrFile=fileName;save.nMaxFile=MAX_PATH;save.lpstrDefExt=ext;
+    save.Flags=OFN_PATHMUSTEXIST|OFN_OVERWRITEPROMPT|OFN_HIDEREADONLY;save.lpstrTitle=title;
+    if(!GetSaveFileNameW(&save))return;
     std::wstring error;
-    if (!CreateRawFat32Image(fileName, capacities[selected], error)) {
-        MessageBoxW(hwnd, error.c_str(), kWindowTitle, MB_OK | MB_ICONERROR);
-        return;
+    if(!CreateDiskImage(fileName,options.sizeMiB,options.fs,options.format,error)){
+        MessageBoxW(hwnd,error.c_str(),kWindowTitle,MB_OK|MB_ICONERROR);return;
     }
-
-    if (!LoadImage(fileName, error)) {
-        MessageBoxW(hwnd,
-            (L"Image was created, but Project139 could not open it:\r\n" + error).c_str(),
-            kWindowTitle, MB_OK | MB_ICONWARNING);
-        return;
+    if(!LoadImage(fileName,error)){
+        MessageBoxW(hwnd,(L"Image was created, but Project139 could not open it:\r\n"+error).c_str(),kWindowTitle,MB_OK|MB_ICONWARNING);return;
     }
-    SetPanelText(g_statusBar, L"Created and opened new RAW FAT32 image.");
+    const wchar_t* fs=options.fs==CreateFs::Fat16?L"FAT16":L"FAT32";
+    const wchar_t* fmt=options.format==CreateFormat::Hdf?L"RS-IDE HDF":(options.format==CreateFormat::Img?L"IMG":"RAW");
+    SetPanelText(g_statusBar,L"Created and opened "+std::wstring(fmt)+L" / "+fs+L" image.");
 }
 
 HMENU CreateMainMenu()
