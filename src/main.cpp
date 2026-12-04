@@ -101,7 +101,7 @@ std::wstring g_fatMountDiagnostic;
 
 bool FatMount(const PartitionInfo& p);
 void FatRefresh();
-bool FatImportFile(const std::wstring&,std::wstring&);
+bool FatImportFile(const std::wstring&,std::wstring&,bool replaceExisting);
 bool FatExportToTemp(const FatItem&,std::wstring&,std::wstring&);
 bool SaveOverlay();
 
