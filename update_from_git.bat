@@ -29,23 +29,7 @@ if not "%CURRENT_BRANCH%"=="main" (
 )
 
 echo.
-echo Removing previous build directories...
-if exist "build-x64\" (
-    rmdir /s /q "build-x64"
-    if exist "build-x64\" (
-        echo ERROR: Could not remove build-x64.
-        pause
-        exit /b 1
-    )
-)
-if exist "build-x86\" (
-    rmdir /s /q "build-x86"
-    if exist "build-x86\" (
-        echo ERROR: Could not remove build-x86.
-        pause
-        exit /b 1
-    )
-)
+echo Keeping existing build directories; CMake will regenerate them when needed.
 
 git status --porcelain
 for /f "delims=" %%S in ('git status --porcelain') do (
