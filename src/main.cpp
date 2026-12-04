@@ -990,7 +990,7 @@ bool ShowCreateImageOptions(HWND owner, CreateDialogState& state)
 static void PutLe16(BYTE* p,std::uint16_t v){p[0]=static_cast<BYTE>(v);p[1]=static_cast<BYTE>(v>>8);}
 static void PutLe32(BYTE* p,std::uint32_t v){p[0]=static_cast<BYTE>(v);p[1]=static_cast<BYTE>(v>>8);p[2]=static_cast<BYTE>(v>>16);p[3]=static_cast<BYTE>(v>>24);}
 
-bool CreateFatImageData(HANDLE file,std::uint64_t imageBytes,std::uint64_t sizeMiB,CreateFs fs,std::wstring& error)
+bool CreateFatImageData(HANDLE file,std::uint64_t imageBytes,std::uint64_t baseOffset,CreateFs fs,std::wstring& error)
 {
     const std::uint32_t imageSectors=static_cast<std::uint32_t>(imageBytes/512);
     constexpr std::uint32_t partitionStart=2048, fatCount=2;
@@ -1100,7 +1100,7 @@ bool CreateDiskImage(const std::wstring& path,std::uint64_t sizeMiB,CreateFs fs,
                 || !WriteFile(file,h,sizeof(h),&headerWritten,nullptr)
                 || headerWritten!=sizeof(h)){error=L"Cannot write RS-IDE HDF header.";break;}
         }
-        if(!CreateFatImageData(file,dataBytes,sizeMiB,fs,error))break;
+        if(!CreateFatImageData(file,dataBytes,headerBytes,fs,error))break;
         ok=FlushFileBuffers(file)!=FALSE;if(!ok)error=L"Cannot flush completed image.";
     } while(false);
     CloseHandle(file);
