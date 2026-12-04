@@ -924,8 +924,9 @@ bool CreateRawFat32Image(const std::wstring& path, std::uint64_t sizeMiB, std::w
         return false;
     }
 
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
-        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    const std::wstring tempPath = path + L".project139.tmp";
+    HANDLE file = CreateFileW(tempPath.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+        CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) {
         error = L"Cannot create image file. Windows error: " + std::to_wstring(GetLastError());
         return false;
@@ -1048,8 +1049,18 @@ bool CreateRawFat32Image(const std::wstring& path, std::uint64_t sizeMiB, std::w
     } while (false);
 
     CloseHandle(file);
-    if (!ok) DeleteFileW(path.c_str());
-    return ok;
+    if (!ok) {
+        DeleteFileW(tempPath.c_str());
+        return false;
+    }
+    if (!MoveFileExW(tempPath.c_str(), path.c_str(),
+        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        error = L"Cannot move the completed image into place. Windows error: "
+            + std::to_wstring(GetLastError());
+        DeleteFileW(tempPath.c_str());
+        return false;
+    }
+    return true;
 }
 
 void CreateImageDialog(HWND hwnd)
