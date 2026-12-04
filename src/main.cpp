@@ -947,20 +947,20 @@ LRESULT CALLBACK CreateDialogProc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
         const HINSTANCE hi=GetModuleHandleW(nullptr);
         auto label=[&](const wchar_t* t,int y){CreateWindowExW(0,L"STATIC",t,WS_CHILD|WS_VISIBLE,18,y,125,22,w,nullptr,hi,nullptr);};
         label(L"Image size (MiB):",22);
-        s->sizeEdit=CreateWindowExW(WS_EX_CLIENTEDGE,L"EDIT",L"256",WS_CHILD|WS_VISIBLE|ES_AUTOHSCROLL|ES_NUMBER,150,19,190,25,w,reinterpret_cast<HMENU>(IDC_CREATE_SIZE),hi,nullptr);
+        s->sizeEdit=CreateWindowExW(WS_EX_CLIENTEDGE,L"EDIT",L"256",WS_CHILD|WS_VISIBLE|ES_AUTOHSCROLL|ES_NUMBER,150,19,190,25,w,reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CREATE_SIZE)),hi,nullptr);
         label(L"File system:",62);
-        s->fsCombo=CreateWindowExW(0,L"COMBOBOX",nullptr,WS_CHILD|WS_VISIBLE|CBS_DROPDOWNLIST|WS_VSCROLL,150,59,190,120,w,reinterpret_cast<HMENU>(IDC_CREATE_FS),hi,nullptr);
+        s->fsCombo=CreateWindowExW(0,L"COMBOBOX",nullptr,WS_CHILD|WS_VISIBLE|CBS_DROPDOWNLIST|WS_VSCROLL,150,59,190,120,w,reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CREATE_FS)),hi,nullptr);
         SendMessageW(s->fsCombo,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(L"FAT16"));
         SendMessageW(s->fsCombo,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(L"FAT32"));
         SendMessageW(s->fsCombo,CB_SETCURSEL,1,0);
         label(L"Image format:",102);
-        s->formatCombo=CreateWindowExW(0,L"COMBOBOX",nullptr,WS_CHILD|WS_VISIBLE|CBS_DROPDOWNLIST|WS_VSCROLL,150,99,190,120,w,reinterpret_cast<HMENU>(IDC_CREATE_FORMAT),hi,nullptr);
+        s->formatCombo=CreateWindowExW(0,L"COMBOBOX",nullptr,WS_CHILD|WS_VISIBLE|CBS_DROPDOWNLIST|WS_VSCROLL,150,99,190,120,w,reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CREATE_FORMAT)),hi,nullptr);
         SendMessageW(s->formatCombo,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(L"RS-IDE HDF 1.1"));
         SendMessageW(s->formatCombo,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(L"IMG (RAW sectors)"));
         SendMessageW(s->formatCombo,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(L"RAW (RAW sectors)"));
         SendMessageW(s->formatCombo,CB_SETCURSEL,1,0);
-        CreateWindowExW(0,L"BUTTON",L"Create",WS_CHILD|WS_VISIBLE|BS_DEFPUSHBUTTON,150,151,90,29,w,reinterpret_cast<HMENU>(IDC_CREATE_OK),hi,nullptr);
-        CreateWindowExW(0,L"BUTTON",L"Cancel",WS_CHILD|WS_VISIBLE,250,151,90,29,w,reinterpret_cast<HMENU>(IDC_CREATE_CANCEL),hi,nullptr);
+        CreateWindowExW(0,L"BUTTON",L"Create",WS_CHILD|WS_VISIBLE|BS_DEFPUSHBUTTON,150,151,90,29,w,reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CREATE_OK)),hi,nullptr);
+        CreateWindowExW(0,L"BUTTON",L"Cancel",WS_CHILD|WS_VISIBLE,250,151,90,29,w,reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CREATE_CANCEL)),hi,nullptr);
         return 0;
     }
     case WM_COMMAND:
@@ -1040,7 +1040,7 @@ bool CreateFatImageData(HANDLE file,std::uint64_t imageBytes,std::uint64_t baseO
     if(static_cast<std::uint64_t>(fatSectors)*512/(fat32?4:2)<static_cast<std::uint64_t>(clusters)+2){error=L"Internal FAT sizing error.";return false;}
 
     auto writeAt=[&](std::uint64_t off,const BYTE* data,DWORD bytes){
-        LARGE_INTEGER p{};p.QuadPart=static_cast<LONGLONG>(off);
+        LARGE_INTEGER p{};p.QuadPart=static_cast<LONGLONG>(baseOffset+off);
         if(!SetFilePointerEx(file,p,nullptr,FILE_BEGIN))return false;
         DWORD n=0;return WriteFile(file,data,bytes,&n,nullptr)&&n==bytes;
     };
@@ -1154,7 +1154,7 @@ void CreateImageDialog(HWND hwnd)
         MessageBoxW(hwnd,(L"Image was created, but Project139 could not open it:\r\n"+error).c_str(),kWindowTitle,MB_OK|MB_ICONWARNING);return;
     }
     const wchar_t* fs=options.fs==CreateFs::Fat16?L"FAT16":L"FAT32";
-    const wchar_t* fmt=options.format==CreateFormat::Hdf?L"RS-IDE HDF":(options.format==CreateFormat::Img?L"IMG":"RAW");
+    const wchar_t* fmt=options.format==CreateFormat::Hdf?L"RS-IDE HDF":(options.format==CreateFormat::Img?L"IMG":L"RAW");
     SetPanelText(g_statusBar,L"Created and opened "+std::wstring(fmt)+L" / "+fs+L" image.");
 }
 
