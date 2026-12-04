@@ -404,6 +404,26 @@ bool FatMount(const PartitionInfo& p) {
  g_fatMountDiagnostic=L"Mounted successfully.";
  return true;
 }
+bool FatUpdateFsInfo(std::wstring& error){
+ if(!g_fat.fat32)return true;
+ BYTE boot[512]{};if(!ImageReadAt(g_fat.bpbOffset,boot,512)){error=L"Cannot read FAT32 BPB for FSInfo update.";return false;}
+ const uint16_t backup=Le16(boot+50),fsSector=Le16(boot+48),reserved=Le16(boot+14);
+ if(!fsSector||fsSector>=reserved)return true;
+ const uint32_t clusters=(g_fat.total-g_fat.dataStart)/g_fat.spc;
+ const uint32_t freeCount=static_cast<uint32_t>(FatCountFree32());
+ const uint32_t next=freeCount?2u:0xFFFFFFFFu;
+ auto update=[&](uint64_t off){
+  BYTE fs[512]{};if(!ImageReadAt(off,fs,512))return false;
+  if(ReadLe32(fs)!=0x41615252u||ReadLe32(fs+484)!=0x61417272u||ReadLe32(fs+508)!=0xAA550000u)return true;
+  BYTE q[4]{static_cast<BYTE>(freeCount),static_cast<BYTE>(freeCount>>8),static_cast<BYTE>(freeCount>>16),static_cast<BYTE>(freeCount>>24)};
+  if(!ImageWriteAt(off+488,q,4))return false;
+  q[0]=static_cast<BYTE>(next);q[1]=static_cast<BYTE>(next>>8);q[2]=static_cast<BYTE>(next>>16);q[3]=static_cast<BYTE>(next>>24);
+  return ImageWriteAt(off+492,q,4);
+ };
+ if(!update(FatOffset(fsSector))){error=L"Cannot update FAT32 FSInfo.";return false;}
+ if(backup&&backup+fsSector<reserved&&!update(FatOffset(backup+fsSector))){error=L"Cannot update backup FAT32 FSInfo.";return false;}
+ (void)clusters;return true;
+}
 void FatRefresh() {
  if(!g_contentsList) return;
  SendMessageW(g_contentsList,LB_RESETCONTENT,0,0);
@@ -459,13 +479,26 @@ bool FatSet32(std::uint32_t c,std::uint32_t v){
  }
  return true;
 }
+bool FatReadTable32(std::vector<BYTE>& table){
+ const uint64_t bytes=static_cast<uint64_t>(g_fat.sectorsPerFat)*512;
+ if(bytes>512ull*1024*1024)return false;
+ try{table.resize(static_cast<size_t>(bytes));}catch(...){return false;}
+ size_t pos=0;while(pos<table.size()){DWORD n=static_cast<DWORD>((std::min)(table.size()-pos,static_cast<size_t>(1<<20)));
+  if(!ImageReadAt(FatOffset(g_fat.fatStart)+pos,table.data()+pos,n))return false;pos+=n;}
+ return true;
+}
+size_t FatCountFree32(){
+ std::vector<BYTE> table;if(!FatReadTable32(table))return 0;
+ const uint32_t clusters=(g_fat.total-g_fat.dataStart)/g_fat.spc;size_t freeCount=0;
+ for(uint32_t c=2;c<=clusters+1;++c)if((ReadLe32(table.data()+static_cast<size_t>(c)*4)&0x0FFFFFFFu)==0)++freeCount;
+ return freeCount;
+}
 bool FatAlloc32(std::size_t n,std::vector<std::uint32_t>& chain){
- chain.clear();if(!n)return true;
- const std::uint32_t clusters=(g_fat.total-g_fat.dataStart)/g_fat.spc;
- for(std::uint32_t c=2;c<=clusters+1&&chain.size()<n;++c)if(FatGet32(c)==0)chain.push_back(c);
+ chain.clear();if(!n)return true;std::vector<BYTE> table;if(!FatReadTable32(table))return false;
+ const uint32_t clusters=(g_fat.total-g_fat.dataStart)/g_fat.spc;
+ for(uint32_t c=2;c<=clusters+1&&chain.size()<n;++c)if((ReadLe32(table.data()+static_cast<size_t>(c)*4)&0x0FFFFFFFu)==0)chain.push_back(c);
  if(chain.size()!=n){chain.clear();return false;}
- for(std::size_t i=0;i<chain.size();++i)
-  if(!FatSet32(chain[i],i+1<chain.size()?chain[i+1]:0x0FFFFFFFu))return false;
+ for(size_t i=0;i<chain.size();++i)if(!FatSet32(chain[i],i+1<chain.size()?chain[i+1]:0x0FFFFFFFu))return false;
  return true;
 }
 bool FatEnsureCapacity32(std::size_t requiredClusters,std::wstring& error){
@@ -473,7 +506,7 @@ bool FatEnsureCapacity32(std::size_t requiredClusters,std::wstring& error){
  const uint32_t current=(g_fat.total-g_fat.dataStart)/g_fat.spc;
  const uint64_t fatEntries=static_cast<uint64_t>(g_fat.sectorsPerFat)*128u;
  const uint32_t maxClusters=static_cast<uint32_t>((std::min<uint64_t>)(fatEntries>2?fatEntries-2:0,0x0FFFFFF5u));
- size_t freeCount=0;for(uint32_t c=2;c<=current+1;++c)if(FatGet32(c)==0)++freeCount;
+ const size_t freeCount=FatCountFree32();
  if(freeCount>=requiredClusters)return true;
  if(current>=maxClusters){error=L"FAT32 allocation table has no additional cluster entries.";return false;}
  const uint64_t missing=requiredClusters-freeCount;
@@ -670,6 +703,7 @@ bool FatCreateDirectory(const std::wstring& name,uint32_t& newCluster,std::wstri
  return FatReadDir(g_fat.root,g_fat.current);
 }
 bool FatImportPath(const std::wstring& path,std::wstring& error);
+bool FatUpdateFsInfo(std::wstring& error);
 bool FatImportTransactional(const std::wstring& path,std::wstring& error){
  const auto overlayBefore=g_overlay;const bool dirtyBefore=g_dirty;const uint64_t sizeBefore=g_image.fileSize,sectorsBefore=g_image.sectorCount;
  const auto fatBefore=g_fat;const auto partsBefore=g_image.partitions;
@@ -679,6 +713,7 @@ bool FatImportTransactional(const std::wstring& path,std::wstring& error){
   g_image.fileSize=sizeBefore;g_image.sectorCount=sectorsBefore;UpdateDiskPanels();
  };
  if(!FatImportPath(path,error)){rollback();return false;}
+ if(!FatUpdateFsInfo(error)){rollback();return false;}
  return true;
 }
 bool FatImportPath(const std::wstring& path,std::wstring& error){
