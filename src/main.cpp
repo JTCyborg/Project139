@@ -998,7 +998,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         case ID_FILE_SAVE_AS:
             MessageBoxW(hwnd,L"Save As is not supported yet.",kWindowTitle,MB_OK|MB_ICONINFORMATION); return 0;
         case ID_FILE_EXIT:
-            DestroyWindow(hwnd);
+            SendMessageW(hwnd, WM_CLOSE, 0, 0);
             return 0;
         case ID_HELP_ABOUT:
             MessageBoxW(hwnd,
@@ -1010,6 +1010,11 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         }
         break;
 
+    case WM_CLOSE:
+        if(g_dirty && MessageBoxW(hwnd,L"Save changes before closing? Choose No to discard them.",kWindowTitle,MB_YESNOCANCEL|MB_ICONWARNING)==IDCANCEL) return 0;
+        if(g_dirty && MessageBoxW(hwnd,L"Save modified image sectors now?",kWindowTitle,MB_YESNO|MB_ICONQUESTION)==IDYES && !SaveOverlay()) { MessageBoxW(hwnd,L"Save failed. The image will remain open.",kWindowTitle,MB_OK|MB_ICONERROR); return 0; }
+        DestroyWindow(hwnd);
+        return 0;
     case WM_DESTROY:
         if(g_contentsList) RevokeDragDrop(g_contentsList);
         if(g_target){g_target->Release();g_target=nullptr;}
