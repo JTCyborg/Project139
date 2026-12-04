@@ -1088,7 +1088,11 @@ bool CreateDiskImage(const std::wstring& path,std::uint64_t sizeMiB,CreateFs fs,
             PutLe16(id+122,static_cast<std::uint16_t>(sectors>>16));
             PutLe16(id+166,0x0400);PutLe16(id+170,0x0400);
             PutLe16(id+200,0x0100);PutLe16(id+202,0x0000);
-            if(!WriteFile(file,h,sizeof(h),nullptr,nullptr)){error=L"Cannot write RS-IDE HDF header.";break;}
+            LARGE_INTEGER headerPos{}; headerPos.QuadPart=0;
+            DWORD headerWritten=0;
+            if(!SetFilePointerEx(file,headerPos,nullptr,FILE_BEGIN)
+                || !WriteFile(file,h,sizeof(h),&headerWritten,nullptr)
+                || headerWritten!=sizeof(h)){error=L"Cannot write RS-IDE HDF header.";break;}
         }
         if(!CreateFatImageData(file,dataBytes,sizeMiB,fs,error))break;
         ok=FlushFileBuffers(file)!=FALSE;if(!ok)error=L"Cannot flush completed image.";
