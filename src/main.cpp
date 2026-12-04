@@ -58,6 +58,23 @@ struct DiskImage
 
 DiskImage g_image;
 
+struct FatItem { std::wstring name; bool dir=false; std::uint16_t cluster=0; std::uint32_t size=0; };
+struct FatState {
+ bool mounted=false, root=true;
+ std::uint64_t volumeOffset=0;
+ std::uint32_t fatStart=0, rootStart=0, rootSectors=0, dataStart=0, total=0;
+ std::uint16_t rootEntries=0, sectorsPerFat=0;
+ std::uint8_t spc=0, fats=0;
+ std::uint16_t current=0;
+ std::wstring path=L"\\";
+ std::vector<std::pair<std::uint16_t,std::wstring>> parents;
+ std::vector<FatItem> items;
+};
+FatState g_fat;
+
+bool FatMount(const PartitionInfo& p);
+void FatRefresh();
+
 std::wstring FileNameOnly(const std::wstring& path)
 {
     const std::size_t slash = path.find_last_of(L"\\/");
@@ -200,19 +217,7 @@ void UpdateImageUi()
 }
 
 
-struct FatItem { std::wstring name; bool dir=false; std::uint16_t cluster=0; std::uint32_t size=0; };
-struct FatState {
- bool mounted=false, root=true;
- std::uint64_t volumeOffset=0;
- std::uint32_t fatStart=0, rootStart=0, rootSectors=0, dataStart=0, total=0;
- std::uint16_t rootEntries=0, sectorsPerFat=0;
- std::uint8_t spc=0, fats=0;
- std::uint16_t current=0;
- std::wstring path=L"\\";
- std::vector<std::pair<std::uint16_t,std::wstring>> parents;
- std::vector<FatItem> items;
-};
-FatState g_fat;
+
 std::uint16_t Le16(const BYTE* p) { return static_cast<std::uint16_t>(p[0] | (static_cast<std::uint16_t>(p[1])<<8)); }
 std::uint64_t FatOffset(std::uint32_t sector) { return g_image.dataOffset+g_fat.volumeOffset+static_cast<std::uint64_t>(sector)*512; }
 std::wstring FatName(const BYTE* e) {
