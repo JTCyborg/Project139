@@ -92,6 +92,7 @@ struct FatState {
  std::vector<FatItem> items;
 };
 FatState g_fat;
+std::wstring g_fatMountDiagnostic;
 
 bool FatMount(const PartitionInfo& p);
 void FatRefresh();
@@ -264,13 +265,20 @@ void UpdateImageUi()
     SetPanelText(g_partitionsPanel, partitions.str());
 
     g_fat = FatState{};
+    g_fatMountDiagnostic.clear();
     bool fatFound = false;
     for (const PartitionInfo& p : g_image.partitions)
         if ((p.type == 0x04 || p.type == 0x06 || p.type == 0x0E || p.type == 0x0B || p.type == 0x0C) && FatMount(p)) { fatFound = true; break; }
     if (fatFound) FatRefresh();
     else if (g_contentsList) {
         SendMessageW(g_contentsList, LB_RESETCONTENT, 0, 0);
-        SendMessageW(g_contentsList, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"No supported FAT16/FAT32 partition found."));
+        std::wostringstream diag;
+        diag << L"No supported FAT16/FAT32 partition mounted.\r\n"
+             << L"MBR file offset: " << HexValue(g_image.mbrOffset, 8) << L"\r\n"
+             << L"Data offset: " << HexValue(g_image.dataOffset, 8) << L"\r\n"
+             << L"FAT mount diagnostic: " << (g_fatMountDiagnostic.empty() ? L"No FAT partition candidate was attempted." : g_fatMountDiagnostic);
+        const std::wstring message = diag.str();
+        SendMessageW(g_contentsList, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(message.c_str()));
     }
 
     SetPanelText(g_statusBar,L"Ready  |  "+g_image.format+L"  |  "+(g_dirty?L"Modified - File > Save":(g_fat.fat32?L"FAT32 read-only - drag files out":L"Drag files in/out")));
@@ -333,10 +341,20 @@ bool FatReadDir(bool root,std::uint32_t first) {
  return true;
 }
 bool FatMount(const PartitionInfo& p) {
+ auto fail=[](const std::wstring& why){ g_fatMountDiagnostic=why; return false; };
  BYTE b[512]{};
  const std::uint64_t vo=static_cast<std::uint64_t>(p.firstLba)*kSectorSize;
- if(!ImageReadAt(g_image.dataOffset+vo,b,512) || b[510]!=0x55 || b[511]!=0xAA) return false;
- FatState s; s.volumeOffset=vo; s.bpbOffset=g_image.dataOffset+vo;
+ const std::uint64_t bpbFileOffset=g_image.dataOffset+vo;
+ if(!ImageReadAt(bpbFileOffset,b,512)) {
+  std::wostringstream d; d<<L"Cannot read partition boot sector at file offset "<<HexValue(bpbFileOffset,8)<<L".";
+  return fail(d.str());
+ }
+ if(b[510]!=0x55 || b[511]!=0xAA) {
+  std::wostringstream d; d<<L"No 55AA signature at partition boot sector "<<HexValue(bpbFileOffset,8)
+    <<L" (found "<<HexValue(b[510],2)<<L" "<<HexValue(b[511],2)<<L").";
+  return fail(d.str());
+ }
+ FatState s; s.volumeOffset=vo; s.bpbOffset=bpbFileOffset;
  s.partitionStart=p.firstLba; s.partitionSectors=p.sectorCount;
  s.partitionEntryOffset=g_image.mbrOffset+446+static_cast<std::uint64_t>(p.index-1)*16;
  const std::uint16_t bps=Le16(b+11), reserved=Le16(b+14);
@@ -346,17 +364,36 @@ bool FatMount(const PartitionInfo& p) {
  s.fat32=(s.rootEntries==0 && fat16==0 && ReadLe32(b+36)!=0);
  s.sectorsPerFat=s.fat32?ReadLe32(b+36):fat16;
  if(s.fat32) s.rootCluster=ReadLe32(b+44)&0x0FFFFFFFu;
- if(bps!=512 || !s.spc || (s.spc&(s.spc-1)) || !reserved || !s.fats || !s.sectorsPerFat || !s.total || s.total>p.sectorCount) return false;
- if(!s.fat32 && !s.rootEntries) return false;
+ if(bps!=512 || !s.spc || (s.spc&(s.spc-1)) || !reserved || !s.fats || !s.sectorsPerFat || !s.total || s.total>p.sectorCount) {
+  std::wostringstream d; d<<L"Invalid BPB: BPS="<<bps<<L", SPC="<<static_cast<unsigned>(s.spc)
+   <<L", Reserved="<<reserved<<L", FATs="<<static_cast<unsigned>(s.fats)
+   <<L", FAT sectors="<<s.sectorsPerFat<<L", Total="<<s.total
+   <<L", Partition sectors="<<p.sectorCount<<L".";
+  return fail(d.str());
+ }
+ if(!s.fat32 && !s.rootEntries) return fail(L"FAT16 BPB has zero root-directory entries.");
  s.fatStart=reserved; s.rootStart=reserved+static_cast<std::uint32_t>(s.fats)*s.sectorsPerFat;
  s.rootSectors=(static_cast<std::uint32_t>(s.rootEntries)*32+511)/512;
  s.dataStart=s.rootStart+(s.fat32?0:s.rootSectors);
- if(s.dataStart>=s.total || (s.fat32 && s.rootCluster<2)) return false;
+ if(s.dataStart>=s.total || (s.fat32 && s.rootCluster<2)) {
+  std::wostringstream d; d<<L"Invalid FAT layout: dataStart="<<s.dataStart<<L", total="<<s.total
+   <<L", FAT32 root cluster="<<s.rootCluster<<L".";
+  return fail(d.str());
+ }
  const std::uint32_t clusters=(s.total-s.dataStart)/s.spc;
- if(s.fat32 ? clusters<65525 : (clusters<4085 || clusters>=65525)) return false;
+ if(s.fat32 ? clusters<65525 : (clusters<4085 || clusters>=65525)) {
+  std::wostringstream d; d<<(s.fat32?L"FAT32 cluster count below 65525: ":L"FAT16 cluster count outside 4085..65524: ")<<clusters<<L".";
+  return fail(d.str());
+ }
  const std::uint64_t fatEntries=static_cast<std::uint64_t>(s.sectorsPerFat)*512/(s.fat32?4:2);
- if(fatEntries<static_cast<std::uint64_t>(clusters)+2) return false;
- s.mounted=true; g_fat=std::move(s); return FatReadDir(true,0);
+ if(fatEntries<static_cast<std::uint64_t>(clusters)+2) {
+  std::wostringstream d; d<<L"FAT too small: entries="<<fatEntries<<L", required="<<(static_cast<std::uint64_t>(clusters)+2)<<L".";
+  return fail(d.str());
+ }
+ s.mounted=true; g_fat=std::move(s);
+ if(!FatReadDir(true,0)) return fail(L"BPB passed validation, but root directory/FAT chain read failed.");
+ g_fatMountDiagnostic=L"Mounted successfully.";
+ return true;
 }
 void FatRefresh() {
  if(!g_contentsList) return;
