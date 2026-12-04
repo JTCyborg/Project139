@@ -468,6 +468,59 @@ bool FatAlloc32(std::size_t n,std::vector<std::uint32_t>& chain){
   if(!FatSet32(chain[i],i+1<chain.size()?chain[i+1]:0x0FFFFFFFu))return false;
  return true;
 }
+bool FatEnsureCapacity32(std::size_t requiredClusters,std::wstring& error){
+ if(!g_fat.mounted||!g_fat.fat32||requiredClusters==0)return true;
+ const uint32_t current=(g_fat.total-g_fat.dataStart)/g_fat.spc;
+ const uint64_t fatEntries=static_cast<uint64_t>(g_fat.sectorsPerFat)*128u;
+ const uint32_t maxClusters=static_cast<uint32_t>((std::min<uint64_t>)(fatEntries>2?fatEntries-2:0,0x0FFFFFF5u));
+ size_t freeCount=0;for(uint32_t c=2;c<=current+1;++c)if(FatGet32(c)==0)++freeCount;
+ if(freeCount>=requiredClusters)return true;
+ if(current>=maxClusters){error=L"FAT32 allocation table has no additional cluster entries.";return false;}
+ const uint64_t missing=requiredClusters-freeCount;
+ const uint32_t target=static_cast<uint32_t>((std::min<uint64_t>)(maxClusters,static_cast<uint64_t>(current)+missing+128u));
+ if(target<static_cast<uint64_t>(current)+missing){error=L"FAT32 allocation table cannot describe the requested growth.";return false;}
+ const uint64_t total64=static_cast<uint64_t>(g_fat.dataStart)+static_cast<uint64_t>(target)*g_fat.spc;
+ if(total64>0xFFFFFFFFull){error=L"FAT32 volume exceeds the 32-bit BPB sector-count limit.";return false;}
+ const uint32_t newTotal=static_cast<uint32_t>(total64);
+ const uint64_t newEnd=static_cast<uint64_t>(g_fat.partitionStart)+newTotal;
+ uint64_t partitionLimit=0xFFFFFFFFull;
+ for(const auto& p:g_image.partitions)if(p.firstLba>g_fat.partitionStart)partitionLimit=(std::min<uint64_t>)(partitionLimit,p.firstLba);
+ if(newEnd>partitionLimit){error=L"Cannot grow FAT32: another partition occupies the following disk area.";return false;}
+ const uint64_t newDiskSectors=(std::max<uint64_t>)(g_image.sectorCount,newEnd);
+ if(newDiskSectors>g_image.sectorCount){
+  const uint64_t newSize=g_image.dataOffset+newDiskSectors*512ull;
+  LARGE_INTEGER end{};end.QuadPart=static_cast<LONGLONG>(newSize);
+  if(!SetFilePointerEx(g_image.file,end,nullptr,FILE_BEGIN)||!SetEndOfFile(g_image.file)){error=L"Windows could not extend the disk-image file.";return false;}
+  g_image.fileSize=newSize;g_image.sectorCount=newDiskSectors;
+ }
+ auto write32=[&](uint64_t off,uint32_t v){BYTE q[4]{static_cast<BYTE>(v),static_cast<BYTE>(v>>8),static_cast<BYTE>(v>>16),static_cast<BYTE>(v>>24)};return ImageWriteAt(off,q,4);};
+ if(!write32(g_fat.partitionEntryOffset+12,newTotal)){error=L"Cannot update FAT32 MBR partition length.";return false;}
+ BYTE boot[512]{};if(!ImageReadAt(g_fat.bpbOffset,boot,512)){error=L"Cannot read FAT32 boot sector for update.";return false;}
+ if(!write32(g_fat.bpbOffset+32,newTotal)){error=L"Cannot update FAT32 BPB total-sector count.";return false;}
+ const uint16_t backupBoot=Le16(boot+50),fsInfoSector=Le16(boot+48);
+ if(backupBoot&&backupBoot<Le16(boot+14)){
+  const uint64_t backupOff=FatOffset(backupBoot);
+  if(!write32(backupOff+32,newTotal)){error=L"Cannot update backup FAT32 boot sector.";return false;}
+ }
+ uint32_t freeAfter=static_cast<uint32_t>(freeCount+(target-current));
+ auto updateFsInfo=[&](uint64_t off){
+  BYTE fs[512]{};if(!ImageReadAt(off,fs,512))return false;
+  if(ReadLe32(fs)!=0x41615252u||ReadLe32(fs+484)!=0x61417272u||ReadLe32(fs+508)!=0xAA550000u)return true;
+  BYTE q[4]{static_cast<BYTE>(freeAfter),static_cast<BYTE>(freeAfter>>8),static_cast<BYTE>(freeAfter>>16),static_cast<BYTE>(freeAfter>>24)};
+  if(!ImageWriteAt(off+488,q,4))return false;
+  const uint32_t next=(current+2<=target+1)?current+2:0xFFFFFFFFu;
+  q[0]=static_cast<BYTE>(next);q[1]=static_cast<BYTE>(next>>8);q[2]=static_cast<BYTE>(next>>16);q[3]=static_cast<BYTE>(next>>24);
+  return ImageWriteAt(off+492,q,4);
+ };
+ if(fsInfoSector&&fsInfoSector<Le16(boot+14)){
+  if(!updateFsInfo(FatOffset(fsInfoSector))){error=L"Cannot update FAT32 FSInfo sector.";return false;}
+  if(backupBoot&&backupBoot+fsInfoSector<Le16(boot+14))
+   if(!updateFsInfo(FatOffset(backupBoot+fsInfoSector))){error=L"Cannot update backup FAT32 FSInfo sector.";return false;}
+ }
+ g_fat.total=newTotal;g_fat.partitionSectors=newTotal;
+ for(auto& p:g_image.partitions)if(p.firstLba==g_fat.partitionStart&&p.index){p.sectorCount=newTotal;break;}
+ UpdateDiskPanels();return true;
+}
 bool FatEnsureCapacity(std::size_t requiredClusters,std::wstring& error){
  if(!g_fat.mounted||requiredClusters==0)return true;
  const std::uint32_t fatCapacity=static_cast<std::uint32_t>(g_fat.sectorsPerFat)*256u;
