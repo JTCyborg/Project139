@@ -360,29 +360,7 @@ void FatDoubleClick(HWND hwnd)
     }
     g_fat.path+=(g_fat.path==L"\\"?L"":L"\\")+name;
     FatRefresh();
-}include <windows.h>
-#include <commdlg.h>
-#include <commctrl.h>
-#include <shellapi.h>
-#include <shlobj.h>
-#include <objbase.h>
-
-#include <cstdint>
-#include <cstring>
-#include <cstdlib>
-#include <array>
-#include <map>
-#include <algorithm>
-#include <iomanip>
-#include <sstream>
-#include <string>
-#include <utility>
-#include <vector>
-
-#pragma comment(lib, "Comdlg32.lib")
-#pragma comment(lib, "Shell32.lib")
-#pragma comment(lib, "Ole32.lib")
-#pragma comment(lib, "Comctl32.lib")
+}
 
 namespace
 {
