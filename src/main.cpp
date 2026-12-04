@@ -482,6 +482,7 @@ bool FatEnsureCapacity32(std::size_t requiredClusters,std::wstring& error){
  const uint64_t total64=static_cast<uint64_t>(g_fat.dataStart)+static_cast<uint64_t>(target)*g_fat.spc;
  if(total64>0xFFFFFFFFull){error=L"FAT32 volume exceeds the 32-bit BPB sector-count limit.";return false;}
  const uint32_t newTotal=static_cast<uint32_t>(total64);
+ for(uint32_t c=current+2;c<=target+1;++c)if(!FatSet32(c,0)){error=L"Cannot initialize newly exposed FAT32 cluster entries.";return false;}
  const uint64_t newEnd=static_cast<uint64_t>(g_fat.partitionStart)+newTotal;
  uint64_t partitionLimit=0xFFFFFFFFull;
  for(const auto& p:g_image.partitions)if(p.firstLba>g_fat.partitionStart)partitionLimit=(std::min<uint64_t>)(partitionLimit,p.firstLba);
@@ -628,7 +629,6 @@ bool FatAddEntries(const std::vector<std::array<BYTE,32>>& entries,std::wstring&
  }
  if(start==SIZE_MAX){error=fixedRoot?L"FAT16 fixed root directory is full.":L"No contiguous directory entry range available.";return false;}
  for(size_t j=0;j<entries.size();++j)if(!ImageWriteAt(slots[start+j],entries[j].data(),32)){error=L"Directory entry write failed.";return false;}
- if(start+entries.size()<slots.size()){BYTE e[32]{};if(!ImageWriteAt(slots[start+entries.size()],e,32))return false;}
  return true;
 }
 bool FatImportFile(const std::wstring& path,std::wstring& error){
@@ -967,8 +967,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         case ID_HELP_ABOUT:
             MessageBoxW(hwnd,
                 L"Project139 - HDF / VHD Manager\r\n"
-                L"Stage: RAW / RS-IDE with FAT16/FAT32 browsing and file import/export\r\n"
-                L"FAT32 writes are staged in memory until File > Save.",
+                L"Stage: RAW / RS-IDE with FAT16/FAT32 import, export and folder support\r\n"
+                L"VFAT long names, directory growth and FAT32 volume growth are supported.",
                 kWindowTitle, MB_OK | MB_ICONINFORMATION);
             return 0;
         }
